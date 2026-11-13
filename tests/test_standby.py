@@ -27,7 +27,9 @@ class FakeHci:
         self.scans = 0
         self.on_wait: Any = None
         self.on_adv: Any = None
-        self.connect_result: tuple[Link | None, int] = (None, 0x3E)
+        self.connect_result: tuple[Link | None, int] | None = None  # pending until set
+        self.dialled: list[str] = []
+        self.cancelled = 0
         self.disconnected: list[int] = []
 
     def scan_start(self, active: bool, interval: int = 96, window: int = 96) -> None:
@@ -37,8 +39,16 @@ class FakeHci:
     def scan_stop(self) -> None:
         self.scanning = False
 
-    def connect(self, address: str, address_type: int, p: Any, timeout: float) -> tuple[Link | None, int]:
-        return self.connect_result
+    def connect_start(self, address: str, address_type: int, p: Any) -> int:
+        self.dialled.append(address)
+        return 0
+
+    def connect_poll(self) -> tuple[Link | None, int] | None:
+        got, self.connect_result = self.connect_result, None
+        return got
+
+    def connect_cancel(self) -> None:
+        self.cancelled += 1
 
     def disconnect(self, link: Link, reason: int = 0x13) -> None:
         link.lost = True
@@ -122,16 +132,34 @@ def test_a_search_that_hears_nothing_is_tried_again_later() -> None:
     assert "no other unit heard" in e.stats_copy().standby_last
 
 
+def test_the_dial_does_not_block_and_gives_up_after_its_window() -> None:
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    e.ready_since = (mesh.millis() - mesh.STANDBY_AFTER_MS - 1) & 0xFFFFFFFF
+    sb.tick()  # searching
+    heard(e, 20, -76)
+    sb.tick()  # dial asked of the controller, and back to the main session
+    assert sb.state == "dialling" and e.hci.dialled == ["00:00:5e:00:53:14"]  # type: ignore[attr-defined]
+    sb.tick()
+    assert sb.state == "dialling"  # still waiting for the unit's next advertisement
+    sb.dial_from = (mesh.millis() - mesh.STANDBY_CONNECT_WINDOW_MS - 1) & 0xFFFFFFFF
+    sb.tick()
+    assert e.hci.cancelled == 1 and sb.state == "waiting" and 20 in sb.avoid  # type: ignore[attr-defined]
+    assert "no answer in 45 s" in e.stats_copy().standby_last
+
+
 def test_a_failed_dial_avoids_that_unit_and_backs_off() -> None:
     e = engine()
     sb = e.standby
     assert sb is not None
     slot = heard(e, 20, -76)
-    sb.dial(slot)  # the fake adapter answers 0x3e: never established
+    sb.dial(slot)
+    e.hci.connect_result = (None, 0x3E)  # type: ignore[attr-defined]  # never established
+    sb.tick()
     assert sb.state == "waiting" and 20 in sb.avoid and sb.e is None
     s = e.stats_copy()
     assert s.standby_dials == 1 and s.standby_failures == 1 and "unit 20" in s.standby_last
-    assert e.hci.on_wait == e.beat  # type: ignore[attr-defined]
     # The main session's failure count and the fault ring are not the standby's.
     assert s.failures == 0
 
@@ -174,6 +202,15 @@ def test_an_asked_failover_hangs_up_the_main_link_and_counts_no_drop() -> None:
     assert e.hci.disconnected == [0x40]  # type: ignore[attr-defined]
     s = e.stats_copy()
     assert s.promotions == 1 and s.drops == 0
+
+
+def test_ending_the_main_session_cancels_a_pending_dial() -> None:
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    sb.dial(heard(e, 20, -76))
+    e.hang_up()
+    assert e.hci.cancelled == 1 and sb.state == "off"  # type: ignore[attr-defined]
 
 
 def test_turning_it_off_ends_it() -> None:

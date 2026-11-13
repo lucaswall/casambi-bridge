@@ -64,9 +64,11 @@ the standby held when the main session was hung up, and the main redialled in 1 
   one advertisement is enough, since beside a session that has run a while units advertise about
   once in 15 s), the strongest that the rules under "How the target is chosen" would dial.
 - **When.** A second after the main session is ready, while the units still advertise readily,
-  when no command is waiting and no survey runs. The dial blocks the radio thread for a few
-  seconds, 8 s to link at most, then the handshake and the state burst: the main session's reports are read meanwhile, and a command that arrives
-  waits for it. A failed search, dial or a dropped standby is tried again after 15 s, 30 s, 1, 2,
+  when no command is waiting and no survey runs. Beside a session a unit's next advertisement
+  can be 15 s or more away (measured: 6.4 s once, more than 8 s three times), so the controller
+  is asked to link at it and waits up to 45 s while the main session carries on. Once linked, the
+  handshake and the state burst block the radio thread a second or two: the main session's
+  reports are read meanwhile, and a command that arrives waits for them. A failed search, dial or a dropped standby is tried again after 15 s, 30 s, 1, 2,
   then 5 min; a unit whose dial failed is not dialled for it again for 5 min.
 - **What counts.** A drop the standby took over is a drop in `link.drops`, logged as a line, not
   a fault; `link.promotions` counts takeovers. `POST /api/failover` ends the main link on purpose,

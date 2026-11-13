@@ -372,7 +372,9 @@ WRITE_TIMEOUT_S = 10.0
 # that has run a while they advertise about once in 15 s (measured on the host).
 STANDBY_AFTER_MS = 1000
 STANDBY_SEARCH_MS = 30000  # listening beside the session for another unit's own address
-STANDBY_CONNECT_TIMEOUT_MS = CONNECT_TIMEOUT_MS  # its next advertisement can be seconds away
+# Beside a session a unit's next advertisement can be 15 s or more away: the controller waits for
+# it while the main session carries on (Hci.connect_start), and only the setup after blocks.
+STANDBY_CONNECT_WINDOW_MS = 45000
 STANDBY_RETRY_MS = (15000, 30000, 60000, 120000, 300000)  # after a search or dial that failed, or a drop
 STANDBY_AVOID_MS = 300000  # a unit whose dial failed is not dialled for the standby again this long
 # What a session is, for the main engine taking over the standby's (promote).
@@ -444,6 +446,7 @@ LOOP_STUCK_MS = 120000
 NO_UNIT = -2
 
 CHAR_UUID_LE = bytes(reversed(uuid.UUID(AUTH_CHAR_UUID).bytes))  # ATT carries UUIDs little-endian
+CONN_PARAMS = ConnParams(INTERVAL_MIN, INTERVAL_MAX, LATENCY, SUPERVISION, SCAN_INTERVAL, SCAN_WINDOW)
 
 
 def millis() -> int:
@@ -922,15 +925,19 @@ class _Engine:
         self.set_phase(Phase.Connecting)
         with self.stats_lock:
             self.s.attempts += 1
-        params = ConnParams(INTERVAL_MIN, INTERVAL_MAX, LATENCY, SUPERVISION, SCAN_INTERVAL, SCAN_WINDOW)
         address = format_address(via.addr)
         start = millis()
-        link, status = self.hci.connect(address, via.type, params, timeout_ms / 1000)
+        link, status = self.hci.connect(address, via.type, CONN_PARAMS, timeout_ms / 1000)
         if link is None:
             self.never_linked = status in (CONN_FAILED_TO_ESTABLISH, -1)
             what = "no answer in time" if status == -1 else reason_name(status)
             self.fail(f"connect failed (0x{status & 0xFF:02x}) after {age_ms(millis(), start)}ms: {what}")
         assert link is not None
+        self.linked(link)
+
+    def linked(self, link: Link) -> None:
+        """A link the controller reports formed: the service and characteristic found on it."""
+        self.set_phase(Phase.Connecting)
         self.link = link
         try:
             self.discover()
@@ -1870,7 +1877,7 @@ class _Engine:
                         "mesh",
                         f"key exchange locked to {form_bytes(self.policy.form())} after a lasting session",
                     )
-            if self.survey_flag.is_set() and not self.surveying:
+            if self.survey_flag.is_set() and not self.surveying and (sb is None or sb.state != "dialling"):
                 self.survey_flag.clear()
                 self.start_survey(self.survey_active)
             if self.surveying and elapsed(millis(), self.survey_until, SURVEY_MS):
@@ -2275,6 +2282,8 @@ class _Standby:
         self.search_from = 0
         self.rssi_at = 0
         self.avoid: dict[int, int] = {}  # unit: when its dial failed
+        self.slot = AdvSlot()  # the unit being dialled
+        self.dial_from = 0
 
     # -- for the main engine
 
@@ -2313,12 +2322,22 @@ class _Standby:
             elif elapsed(now, self.search_from, STANDBY_SEARCH_MS):
                 self.stop_search()
                 self.retry(now, "no other unit heard advertising beside the session")
+            return
+        if self.state == "dialling":
+            got = m.hci.connect_poll()
+            if got is not None:
+                self.linked(*got)
+            elif elapsed(now, self.dial_from, STANDBY_CONNECT_WINDOW_MS):
+                m.hci.connect_cancel()
+                self.failed(now, f"no answer in {STANDBY_CONNECT_WINDOW_MS // 1000} s")
 
     def close(self, why: str) -> None:
         """Ends the standby's session, if any; `off` until the main loop looks again."""
         c, self.e = self.e, None
         if self.state == "searching":
             self.stop_search()
+        if self.state == "dialling" and self.main.hci.sock is not None:
+            self.main.hci.connect_cancel()
         if c is not None:
             self.merge(c)
             c.hang_up()
@@ -2384,12 +2403,35 @@ class _Standby:
             return dataclasses.replace(best) if best is not None else None
 
     def dial(self, slot: AdvSlot) -> None:
-        """Blocks the radio thread for a few seconds at most; the main session's reports are read
-        meanwhile (keep_main), and a command that arrives waits for it."""
+        """Asks the controller to link at the unit's next advertisement and returns: the main
+        session carries on, and tick() polls."""
         m = self.main
-        self.set("dialling")
         with m.stats_lock:
             m.s.standby_dials += 1
+        self.slot = slot
+        self.dial_from = millis()
+        st = m.hci.connect_start(slot.text, slot.addr_type, CONN_PARAMS)
+        if st:
+            self.failed(self.dial_from, f"the adapter refused to dial (0x{st:02x})")
+            return
+        self.set("dialling", f"waiting for unit {slot.unit}'s next advertisement")
+
+    def failed(self, now: int, why: str) -> None:
+        unit = self.slot.unit
+        self.avoid[unit] = now
+        with self.main.stats_lock:
+            self.main.s.standby_failures += 1
+        logline("mesh", f"standby: the dial to unit {unit} failed: {why}")
+        self.retry(now, f"the dial to unit {unit} failed: {why}")
+
+    def linked(self, link: Link | None, status: int) -> None:
+        """The controller answered the dial. The setup blocks the radio thread a second or two; the
+        main session's reports are read meanwhile (keep_main), and a command that arrives waits."""
+        m, slot = self.main, self.slot
+        if link is None:
+            self.failed(millis(), f"{reason_name(status)} (0x{status & 0xFF:02x})")
+            return
+        with m.stats_lock:
             serving = m.s.gateway_unit
         c = _Engine(m.net, m.address, role="standby ")
         c.hci = m.hci
@@ -2403,7 +2445,7 @@ class _Standby:
         ok = False
         m.hci.on_wait = self.keep_main
         try:
-            c.connect(via, STANDBY_CONNECT_TIMEOUT_MS)
+            c.linked(link)
             ok = c.handshake() != End.Refused and c.settle() is None
             # One link per unit: a unit answering for the main session's unit is no standby.
             ok = ok and c.stats_copy().gateway_unit != serving
@@ -2416,10 +2458,7 @@ class _Standby:
         if not ok:
             why = c.why or "it answered for the unit serving the main session"
             c.hang_up()
-            self.avoid[slot.unit] = now
-            with m.stats_lock:
-                m.s.standby_failures += 1
-            self.retry(now, f"the dial to unit {slot.unit} failed: {why}")
+            self.failed(now, why)
             return
         c.ready_since = now
         c.ready_flag = True

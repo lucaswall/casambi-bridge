@@ -183,6 +183,7 @@ class Hci:
         self._conn_result: tuple[int, int, str, int, int, int] | None = None
         self._early_acl: deque[tuple[int, bytes]] = deque(maxlen=EARLY_ACL)  # (uptime ms, packet)
         self._connecting = False  # only then is data for an unknown handle kept
+        self._asked_timeout = 400  # the supervision timeout the pending connection asked for
         self.links: dict[int, Link] = {}
         self.on_adv: Callable[[AdvReport], None] | None = None
         # Called on every pass of a wait: the caller's heartbeat, so a long wait is not a stall.
@@ -207,6 +208,8 @@ class Hci:
         self._cmd_result.clear()
         self._acl_queue.clear()
         self._early_acl.clear()
+        self._connecting = False
+        self._conn_result = None
         self._in_flight.clear()
         self.links.clear()
         self.scanning = False
@@ -235,6 +238,7 @@ class Hci:
                 self.sock = None
         self.links.clear()
         self.scanning = False
+        self._connecting = False
 
     def _send(self, packet: bytes) -> None:
         if self.sock is None:
@@ -411,19 +415,24 @@ class Hci:
         """(link, 0) when the controller reports the connection, else (None, HCI status): the
         controller's refusal, or the connection's failure, -1 for no connection in time. A link can
         still turn out never established: it drops with 0x3E."""
+        st = self.connect_start(address, address_type, p)
+        if st:
+            return None, st
+        if not self.wait(lambda: self._conn_result is not None, timeout):
+            self.connect_cancel()
+            return None, -1
+        got = self.connect_poll()
+        assert got is not None
+        return got
+
+    def connect_start(self, address: str, address_type: int, p: ConnParams) -> int:
+        """Asks the controller to link to the address at its next advertisement, without waiting:
+        0 when it took the request (then connect_poll, or connect_cancel), else its refusal. One
+        at a time; links already up carry on meanwhile."""
         self.scan_stop()
         self._conn_result = None
         self._early_acl.clear()
         self._connecting = True
-        try:
-            return self._connect(address, address_type, p, timeout)
-        finally:
-            self._connecting = False
-            self._early_acl.clear()
-
-    def _connect(
-        self, address: str, address_type: int, p: ConnParams, timeout: float
-    ) -> tuple[Link | None, int]:
         prm = struct.pack(
             "<HHBB6sBHHHHHH",
             p.scan_interval,
@@ -439,27 +448,47 @@ class Hci:
             0,
             0,
         )
-        r = self.issue(0x08, 0x000D, prm, what="LE create connection")
+        try:
+            r = self.issue(0x08, 0x000D, prm, what="LE create connection")
+        except BaseException:
+            self._connect_done()
+            raise
         if not r or r[0] != 0:
-            return None, r[0] if r else 0x1F
-        if not self.wait(lambda: self._conn_result is not None, timeout):
-            self.try_cmd(0x08, 0x000E)  # cancel; the controller then reports status 0x02
-            self.wait(lambda: self._conn_result is not None, 2.0)
-            late = self._late_result()
-            if late is not None and late[0] == 0:
-                stray = Link(late[1], late[2], late[3], late[4], late[5])
-                self.links[stray.handle] = stray
-                self.disconnect(stray)
-            return None, -1
+            self._connect_done()
+            return r[0] if r else 0x1F
+        self._asked_timeout = p.timeout
+        return 0
+
+    def connect_poll(self) -> tuple[Link | None, int] | None:
+        """None while the connection asked for is pending; then (link, 0) or (None, status)."""
         got = self._conn_result
-        assert got is not None
+        if got is None:
+            return None
+        self._conn_result = None
         st, handle, peer, itv, lat, to = got
         if st != 0:
+            self._connect_done()
             return None, st
-        link = Link(handle, peer, itv, lat, to, timeout_asked=p.timeout)
+        link = Link(handle, peer, itv, lat, to, timeout_asked=self._asked_timeout)
         self.links[handle] = link
         self._take_early_acl(handle)
+        self._connect_done()
         return link, 0
+
+    def connect_cancel(self) -> None:
+        """Gives up the pending connection; one that formed meanwhile is hung up."""
+        self.try_cmd(0x08, 0x000E)  # the controller then reports status 0x02
+        self.wait(lambda: self._conn_result is not None, 2.0)
+        late, self._conn_result = self._conn_result, None
+        self._connect_done()
+        if late is not None and late[0] == 0:
+            stray = Link(late[1], late[2], late[3], late[4], late[5])
+            self.links[stray.handle] = stray
+            self.disconnect(stray)
+
+    def _connect_done(self) -> None:
+        self._connecting = False
+        self._early_acl.clear()
 
     def _take_early_acl(self, handle: int) -> None:
         now = uptime_ms() & 0xFFFFFFFF
@@ -469,9 +498,6 @@ class Hci:
                 0
             ] & 0x0FFF == handle:
                 self._acl(p)
-
-    def _late_result(self) -> tuple[int, int, str, int, int, int] | None:
-        return self._conn_result
 
     def disconnect(self, link: Link, reason: int = 0x13) -> None:
         if link.lost or link.handle not in self.links:
