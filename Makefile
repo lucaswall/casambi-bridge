@@ -42,6 +42,8 @@ deploy: verify  ## Build origin/main in the deploy tree and restart the containe
 	git -C $(DEPLOY) fetch -q origin
 	git -C $(DEPLOY) reset -q --hard origin/main
 	cd $(DEPLOY) && CASAMBI_BUILD=$$(git rev-parse --short HEAD) docker compose up -d --build --quiet-pull
+	@# Each build leaves the image it replaced dangling; this project's alone are removed.
+	docker image prune -f --filter label=org.opencontainers.image.title=casambi-bridge >/dev/null
 	@$(MAKE) --no-print-directory wait-up
 
 install-service:  ## First time: clone the deploy tree; then put .env in it and run make deploy
