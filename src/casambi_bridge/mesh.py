@@ -368,9 +368,11 @@ WRITE_TIMEOUT_S = 10.0
 # it connects or hangs up. Past this the oldest goes, as the pending queue does: a newer command for
 # the same light replaces an older one anyway.
 # The standby: a second session through another unit, held beside the main one (docs/radio.md).
-STANDBY_AFTER_MS = 10000  # the main session settles first
-STANDBY_SEARCH_MS = 15000  # listening beside the session for another unit's own address
-STANDBY_CONNECT_TIMEOUT_MS = 5000  # a unit heard advertising just now links in about a second
+# Right after the main session forms, while the units still advertise readily: beside a session
+# that has run a while they advertise about once in 15 s (measured on the host).
+STANDBY_AFTER_MS = 1000
+STANDBY_SEARCH_MS = 30000  # listening beside the session for another unit's own address
+STANDBY_CONNECT_TIMEOUT_MS = CONNECT_TIMEOUT_MS  # its next advertisement can be seconds away
 STANDBY_RETRY_MS = (15000, 30000, 60000, 120000, 300000)  # after a search or dial that failed, or a drop
 STANDBY_AVOID_MS = 300000  # a unit whose dial failed is not dialled for the standby again this long
 # What a session is, for the main engine taking over the standby's (promote).
@@ -2371,7 +2373,7 @@ class _Standby:
                     and not s.network
                     and s.unit >= 0
                     and s.unit != serving
-                    and m.nodes.candidate(s, now)
+                    and m.nodes.candidate(s, now, min_samples=1)
                     # Heard during this search: a unit heard before the main session linked may
                     # have stopped advertising connectable since.
                     and (s.seen - self.search_from) & 0xFFFFFFFF < 0x80000000

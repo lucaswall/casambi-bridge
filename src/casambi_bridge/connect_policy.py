@@ -212,14 +212,16 @@ class NodePolicy:
     def distrusted(self, unit: int) -> bool:
         return self._distrusted.has(unit)
 
-    def candidate(self, s: AdvSlot, now: int) -> bool:
+    def candidate(self, s: AdvSlot, now: int, min_samples: int = 2) -> bool:
+        """min_samples: one for the standby, whose search hears a unit beside a session seldom, and
+        an advertisement just heard is what the dial needs."""
         if not s.connectable or not current(s, now):
             return False
         if s.network:
             return True
         return (
             node_advert(s)
-            and s.samples >= 2
+            and s.samples >= min_samples
             and self._lights.has(s.unit)
             and not self.cool_left_ms(s.unit, now)
             and not self.distrusted(s.unit)
