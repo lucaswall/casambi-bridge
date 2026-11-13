@@ -140,6 +140,12 @@ was never established"). All of them are `null` until an active survey has run, 
 passive one. `answerers[]` lists up to 12 devices outside the network that answered (address,
 type, RSSI, count, company id, name), strongest first: a control to probe.
 
+Survey before a session, not during one. Beside a session the scan gets 30 ms of every 100 ms,
+the serving unit advertises non-connectable and the network address goes quiet, so units' answers
+are rare: none in a measured 10 s, against 10 from all three advertisers in a 6 s full-duty scan.
+To queue one before the next attempt: `POST /api/radio?sessions=0`, then
+`POST /api/survey?active=1`, then `POST /api/radio?sessions=1`.
+
 ### Does a link form?
 
 `POST /api/probe` dials one address, notes whether the link formed and whether it held for
