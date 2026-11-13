@@ -15,6 +15,8 @@ from .invocation import BUTTON_EVENT_OP, BUTTON_TARGET, INPUT_TARGET, NOTIFY_INP
 
 # Held this long or more, a release is a long one.
 LONG_PRESS_MS = 500
+# A press not released within this is forgotten: its release was lost (a drop, a missed frame).
+PRESS_MAX_MS = 60000
 # release: one whose press was not heard, so its length is unknown.
 BUTTON_EVENTS = ("press", "short_release", "long_release", "release")
 INPUT_EVENTS = ("input",)
@@ -47,7 +49,8 @@ class Tracker:
     """Presses and releases into press, short_release and long_release; the radio thread's alone."""
 
     def __init__(self) -> None:
-        self._down: dict[tuple[int, int], int] = {}  # (unit, button): when it was pressed
+        # (unit, button): (when it was pressed, the frame's origin: the switch's own counter in it)
+        self._down: dict[tuple[int, int], tuple[int, int]] = {}
 
     def feed(self, f: Frame, at: int) -> Event | None:
         got = decode(f)
@@ -57,15 +60,19 @@ class Tracker:
         if kind == "input":
             return Event(unit, kind, index, "input", at, payload=payload.hex())
         key = (unit, index)
+        for k in [k for k, (t, _o) in self._down.items() if (at - t) & _U32 > PRESS_MAX_MS]:
+            del self._down[k]
+        down = self._down.get(key)
         if payload[0] & 0x80:
-            if key in self._down:
+            if down is not None and down[1] == f.origin:
                 return None  # the same press again (a copy outside the filter's window)
-            self._down[key] = at
+            # A new press: the switch counted it anew, and the last one's release was lost.
+            self._down[key] = (at, f.origin)
             return Event(unit, kind, index, "press", at)
-        pressed = self._down.pop(key, None)
-        if pressed is None:
+        self._down.pop(key, None)
+        if down is None:
             return Event(unit, kind, index, "release", at)
-        held = (at - pressed) & _U32
+        held = (at - down[0]) & _U32
         return Event(
             unit, kind, index, "long_release" if held >= LONG_PRESS_MS else "short_release", at, held
         )

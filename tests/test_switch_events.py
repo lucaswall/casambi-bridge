@@ -42,6 +42,24 @@ def test_a_release_without_its_press_is_just_a_release() -> None:
     assert e is not None and e.type == "release" and e.held_ms == -1
 
 
+def test_a_lost_release_does_not_swallow_the_next_press() -> None:
+    t = Tracker()
+    t.feed(button(33, 0, True, origin=0x2101), 1000)  # its release never arrives
+    e = t.feed(button(33, 0, True, origin=0x2102), 9000)  # the switch counted a new press
+    assert e is not None and e.type == "press"
+    e = t.feed(button(33, 0, False, origin=0x2103), 9200)
+    assert e is not None and e.type == "short_release" and e.held_ms == 200
+
+
+def test_a_press_never_released_is_forgotten() -> None:
+    from casambi_bridge.switch_events import PRESS_MAX_MS
+
+    t = Tracker()
+    t.feed(button(33, 0, True), 1000)
+    e = t.feed(button(33, 0, False), 1000 + PRESS_MAX_MS + 1)
+    assert e is not None and e.type == "release" and e.held_ms == -1
+
+
 def test_a_repeated_press_is_one_press() -> None:
     t = Tracker()
     assert t.feed(button(33, 0, True), 1000) is not None

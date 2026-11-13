@@ -118,3 +118,20 @@ def test_every_wait_calls_the_heartbeat(pair: tuple[Hci, socket.socket]) -> None
     hci.on_wait = lambda: beats.append(1)
     assert not hci.wait(lambda: False, 0.2)
     assert len(beats) >= 2
+
+
+def test_a_link_that_drops_before_it_is_polled_is_handed_back_lost(pair: tuple[Hci, socket.socket]) -> None:
+    """The standby's dial is polled a pass later: a link that never established (0x3e) may have
+    connected and dropped in between, and must not come back looking alive."""
+    hci, adapter = pair
+    adapter.send(command_status(0, LE_CREATE_CONNECTION))
+    assert hci.connect_start("00:00:5e:00:53:01", 0, ConnParams()) == 0
+    adapter.send(le_connection_complete(0x40))
+    adapter.send(event(0x05, struct.pack("<BHB", 0, 0x40, 0x3E)))  # disconnection complete
+    while hci.pump(0.05):
+        pass
+    got = hci.connect_poll()
+    assert got is not None
+    link, status = got
+    assert status == 0 and link is not None and link.lost and link.reason == 0x3E
+    assert 0x40 not in hci.links

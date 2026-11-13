@@ -378,7 +378,13 @@ STANDBY_SEARCH_MS = 30000  # listening beside the session for another unit's own
 # it while the main session carries on (Hci.connect_start), and only the setup after blocks.
 STANDBY_CONNECT_WINDOW_MS = 45000
 STANDBY_RETRY_MS = (15000, 30000, 60000, 120000, 300000)  # after a search or dial that failed, or a drop
-STANDBY_AVOID_MS = 300000  # a unit whose dial failed is not dialled for the standby again this long
+# A unit is not dialled for the standby again this long after it did not answer at all, or after
+# two failures in a row of its own (one link in five fails to establish here, by chance).
+STANDBY_AVOID_MS = 300000
+# The setup once linked blocks the radio thread: it gives up past this, at once when the main link
+# drops, and after a moment when a command waits for the main session.
+STANDBY_SETUP_MS = 6000
+STANDBY_SETUP_YIELD_MS = 1500
 # What a session is, for the main engine taking over the standby's (promote).
 SESSION_FIELDS = (
     "link",
@@ -389,7 +395,6 @@ SESSION_FIELDS = (
     "key",
     "out_counter",
     "in_counter",
-    "origin",
     "via_unit",
     "back_at",
     "valid_at",
@@ -523,6 +528,10 @@ def form_bytes(f: KexForm) -> str:
 
 class _Fail(Exception):
     """An attempt ended; the text is already logged and recorded."""
+
+
+class _StandbyAbort(Exception):
+    """The standby's setup gave way to the main session: no fault of the unit dialled."""
 
 
 class _Engine:
@@ -1656,13 +1665,17 @@ class _Engine:
             if not self.logged_mac:
                 self.logged_mac = True
                 logerror(
-                    "mesh", f"a notification failed its MAC: {len(data)} bytes, starting {data[:8].hex()}"
+                    "mesh",
+                    f"{self.role}a notification failed its MAC: {len(data)} bytes, starting {data[:8].hex()}",
                 )
             return
         if replayed:
             if not self.logged_replay:
                 self.logged_replay = True
-                logerror("mesh", f"packet counter {counter} after {self.in_counter}: refused as a replay")
+                logerror(
+                    "mesh",
+                    f"{self.role}packet counter {counter} after {self.in_counter}: refused as a replay",
+                )
             return
         self.in_counter = counter
         self.bad_in_row = 0
@@ -1723,7 +1736,7 @@ class _Engine:
         for uid, ms in late:
             logline("mesh", f"unit {uid} reported its new state after {ms} ms")
         if not whole:
-            logerror("mesh", f"a unit state packet ended mid-entry ({len(body)} bytes)")
+            logerror("mesh", f"{self.role}a unit state packet ended mid-entry ({len(body)} bytes)")
 
     def drain(self) -> None:
         link = self.link
@@ -1920,6 +1933,8 @@ class _Engine:
                     )
             if self.survey_flag.is_set() and not self.surveying and (sb is None or sb.state != "dialling"):
                 self.survey_flag.clear()
+                if sb is not None and sb.state == "searching":
+                    sb.yield_scan()
                 self.start_survey(self.survey_active)
             if self.surveying and elapsed(millis(), self.survey_until, SURVEY_MS):
                 self.end_survey()
@@ -2323,7 +2338,9 @@ class _Standby:
         self.retry_ms = 0
         self.search_from = 0
         self.rssi_at = 0
-        self.avoid: dict[int, int] = {}  # unit: when its dial failed
+        self.avoid: dict[int, int] = {}  # unit: when it was set aside
+        self.fails: dict[int, int] = {}  # unit: its failed dials in a row
+        self.setup_from = -1  # millis the setup of a linked dial began; -1 none
         self.slot = AdvSlot()  # the unit being dialled
         self.dial_from = 0
 
@@ -2371,21 +2388,31 @@ class _Standby:
                 self.linked(*got)
             elif elapsed(now, self.dial_from, STANDBY_CONNECT_WINDOW_MS):
                 m.hci.connect_cancel()
-                self.failed(now, f"no answer in {STANDBY_CONNECT_WINDOW_MS // 1000} s")
+                self.failed(now, f"no answer in {STANDBY_CONNECT_WINDOW_MS // 1000} s", avoid=True)
 
     def close(self, why: str) -> None:
-        """Ends the standby's session, if any; `off` until the main loop looks again."""
+        """Ends the standby's session, if any; `off` until the main loop looks again, whatever the
+        adapter does meanwhile."""
         c, self.e = self.e, None
-        if self.state == "searching":
-            self.stop_search()
-        if self.state == "dialling" and self.main.hci.sock is not None:
-            self.main.hci.connect_cancel()
-        if c is not None:
-            self.merge(c)
-            c.hang_up()
-            logline("mesh", f"standby through unit {c.stats_copy().gateway_unit} ended: {why}")
-        self.retries = 0
-        self.set("off", why if c is not None else None)
+        state = self.state
+        try:
+            if state == "searching":
+                self.stop_search()
+            if state == "dialling" and self.main.hci.sock is not None:
+                self.main.hci.connect_cancel()
+            if c is not None:
+                self.merge(c)
+                c.hang_up()
+                logline("mesh", f"standby through unit {c.stats_copy().gateway_unit} ended: {why}")
+        finally:
+            self.retries = 0
+            self.set("off", why if c is not None else None)
+
+    def yield_scan(self) -> None:
+        """A survey takes the scan; the search starts over after it."""
+        self.stop_search()
+        self.retry_from, self.retry_ms = millis(), 0
+        self.set("waiting", "a survey took the scan")
 
     def hand_over(self) -> tuple[_Engine, Via]:
         """The ready session, to the main engine; the standby starts over."""
@@ -2393,6 +2420,16 @@ class _Standby:
         assert c is not None
         self.merge(c)
         self.e = None
+        with self.main.stats_lock, c.stats_lock:
+            for name in (
+                "packets_in",
+                "bad_packets",
+                "switch_packets",
+                "switch_frames",
+                "switch_copies",
+                "client_frames",
+            ):
+                setattr(self.main.s, name, getattr(self.main.s, name) + getattr(c.s, name))
         self.retries = 0
         self.retry_from, self.retry_ms = millis(), 0
         with self.main.stats_lock:
@@ -2458,9 +2495,13 @@ class _Standby:
             return
         self.set("dialling", f"waiting for unit {slot.unit}'s next advertisement")
 
-    def failed(self, now: int, why: str) -> None:
+    def failed(self, now: int, why: str, avoid: bool = False) -> None:
+        """avoid: at once (it did not answer at all); otherwise after its second failure in a row."""
         unit = self.slot.unit
-        self.avoid[unit] = now
+        self.fails[unit] = self.fails.get(unit, 0) + 1
+        if avoid or self.fails[unit] >= 2:
+            self.avoid[unit] = now
+            self.fails.pop(unit)
         with self.main.stats_lock:
             self.main.s.standby_failures += 1
         logline("mesh", f"standby: the dial to unit {unit} failed: {why}")
@@ -2479,29 +2520,45 @@ class _Standby:
         c.hci = m.hci
         c.policy = m.policy  # the key-exchange form is the network's
         c.copies = m.copies  # a frame both sessions hear is one frame
+        c.confirm = m.confirm  # a report it hears confirms the main session's commands
         c.pause_flag, c.reconnect_flag = m.pause_flag, m.reconnect_flag
         c.net_id = m.net_id
         c.beat = self.keep_main  # type: ignore[method-assign]
+        c.adapter_failed = m.adapter_failed  # type: ignore[method-assign]
         via = Via(bytes(slot.addr[:6]), slot.addr_type, slot.unit)
         c.via_unit = slot.unit
-        ok = False
+        why, unit_fault = "", True
+        self.setup_from = millis()
         m.hci.on_wait = self.keep_main
         try:
             c.linked(link)
-            ok = c.handshake() != End.Refused and c.settle() is None
-            # One link per unit: a unit answering for the main session's unit is no standby.
-            ok = ok and c.stats_copy().gateway_unit != serving
+            if c.handshake() == End.Refused:
+                why = c.why or "the network refused the key"
+            elif c.settle() is not None:
+                why, unit_fault = "asked to stop", False
+            elif c.stats_copy().gateway_unit == serving:
+                # One link per unit: a unit answering for the main session's is no standby.
+                why = "it answered for the unit serving the main session"
         except _Fail:
-            ok = False
+            why = c.why or "failed"
+        except _StandbyAbort as e:
+            why, unit_fault = str(e), False
         finally:
+            self.setup_from = -1
             m.hci.on_wait = m.beat
             self.merge(c)
+            if c.refresh:  # its second refusal of the key asks the cloud, as the main's would
+                m.refresh = True
         now = millis()
-        if not ok:
-            why = c.why or "it answered for the unit serving the main session"
+        if why:
             c.hang_up()
-            self.failed(now, why)
+            if unit_fault:
+                self.failed(now, why)
+            else:
+                logline("mesh", f"standby: the setup through unit {slot.unit} gave way: {why}")
+                self.retry(now, f"gave way: {why}")
             return
+        self.fails.pop(slot.unit, None)
         c.ready_since = now
         c.ready_flag = True
         self.e, self.via = c, via
@@ -2548,12 +2605,23 @@ class _Standby:
                 m.s.standby_rssi = rssi
 
     def keep_main(self) -> None:
-        """While the standby dials: the main session's heartbeat, commands taken and reports read."""
+        """While the standby's setup blocks: the main session's heartbeat, commands taken and reports
+        read. The main session comes first: its drop, a command waiting for it, or a setup taking
+        too long ends the setup (raised out of whatever wait called this)."""
         m = self.main
         m.beat()
         m.absorb_commands()
         if m.link is not None:
             m.drain()
+        if self.setup_from < 0:
+            return
+        took = age_ms(millis(), self.setup_from)
+        if m.link is None or m.link.lost:
+            raise _StandbyAbort("the main link dropped")
+        if took > STANDBY_SETUP_MS:
+            raise _StandbyAbort(f"the setup took more than {STANDBY_SETUP_MS // 1000} s")
+        if took > STANDBY_SETUP_YIELD_MS and m.pending.count():
+            raise _StandbyAbort("a command waits for the main session")
 
     def merge(self, c: _Engine) -> None:
         """Reports the standby read changed the model too: Home Assistant hears of them."""

@@ -40,6 +40,7 @@ class FakeHci:
         self.scanning = False
 
     def connect_start(self, address: str, address_type: int, p: Any) -> int:
+        self.scanning = False  # as the controller: it stops the scan to initiate
         self.dialled.append(address)
         return 0
 
@@ -149,19 +150,22 @@ def test_the_dial_does_not_block_and_gives_up_after_its_window() -> None:
     assert "no answer in 45 s" in e.stats_copy().standby_last
 
 
-def test_a_failed_dial_avoids_that_unit_and_backs_off() -> None:
+def test_a_unit_is_avoided_after_two_failures_or_one_silence() -> None:
     e = engine()
     sb = e.standby
     assert sb is not None
     slot = heard(e, 20, -76)
     sb.dial(slot)
-    e.hci.connect_result = (None, 0x3E)  # type: ignore[attr-defined]  # never established
+    e.hci.connect_result = (None, 0x3E)  # type: ignore[attr-defined]  # never established: by chance
     sb.tick()
-    assert sb.state == "waiting" and 20 in sb.avoid and sb.e is None
+    assert sb.state == "waiting" and 20 not in sb.avoid and sb.e is None
     s = e.stats_copy()
     assert s.standby_dials == 1 and s.standby_failures == 1 and "unit 20" in s.standby_last
-    # The main session's failure count and the fault ring are not the standby's.
-    assert s.failures == 0
+    assert s.failures == 0  # the main session's count and fault ring are not the standby's
+    sb.dial(slot)
+    e.hci.connect_result = (None, 0x3E)  # type: ignore[attr-defined]
+    sb.tick()
+    assert 20 in sb.avoid  # twice in a row
 
 
 def test_the_main_session_takes_over_the_standby_s_link() -> None:
@@ -234,3 +238,103 @@ def test_failover_needs_a_standby(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mesh, "_e", e)
     assert mesh.failover() == "no standby session is up"
     assert not e.failover_flag.is_set()
+
+
+def test_a_survey_takes_the_scan_from_a_search() -> None:
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    e.ready_since = (mesh.millis() - mesh.STANDBY_AFTER_MS - 1) & 0xFFFFFFFF
+    sb.tick()
+    assert sb.state == "searching"
+    sb.yield_scan()
+    assert sb.state == "waiting" and not e.hci.scanning  # type: ignore[attr-defined]
+    e.surveying = True
+    sb.tick()
+    assert sb.state == "waiting"  # not while the survey runs
+    e.surveying = False
+    sb.tick()
+    assert sb.state == "searching"
+
+
+def test_close_ends_off_even_when_the_adapter_fails() -> None:
+    from casambi_bridge.hci import HciError
+
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    sb.dial(heard(e, 20, -76))
+
+    def broken() -> None:
+        raise HciError("gone")
+
+    e.hci.connect_cancel = broken  # type: ignore[attr-defined]
+    with pytest.raises(HciError):
+        sb.close("the main session ended")
+    assert sb.state == "off"
+
+
+def standby_setup(monkeypatch: pytest.MonkeyPatch, gateway: int, refresh: bool = False) -> mesh._Engine:
+    """The setup's protocol steps stubbed: what linked() does around them is under test."""
+
+    def linked(self: mesh._Engine, link: Link) -> None:
+        self.link = link
+
+    def handshake(self: mesh._Engine) -> End:
+        self.s.gateway_unit = gateway
+        self.refresh = refresh
+        return End.Failed  # handshake's "no verdict yet": it went on
+
+    monkeypatch.setattr(mesh._Engine, "linked", linked)
+    monkeypatch.setattr(mesh._Engine, "handshake", handshake)
+    monkeypatch.setattr(mesh._Engine, "settle", lambda self: None)
+    e = engine()
+    e.s.gateway_unit = 43
+    e.link = Link(0x40, "00:00:5e:00:53:2b", 30, 0, 400)
+    return e
+
+
+def test_a_linked_standby_shares_the_main_session_s_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    e = standby_setup(monkeypatch, 20, refresh=True)
+    sb = e.standby
+    assert sb is not None
+    sb.dial(heard(e, 20, -76))
+    e.hci.connect_result = (Link(0x41, "00:00:5e:00:53:14", 30, 0, 400), 0)  # type: ignore[attr-defined]
+    sb.tick()
+    assert sb.state == "up" and sb.e is not None
+    c = sb.e
+    assert c.copies is e.copies and c.confirm is e.confirm and c.policy is e.policy
+    assert c.pause_flag is e.pause_flag and c.reconnect_flag is e.reconnect_flag
+    assert e.hci.on_wait == e.beat  # type: ignore[attr-defined]  # restored after the setup
+    assert e.refresh  # its refusal asks the cloud, as the main's would
+    assert e.stats_copy().standby_unit == 20
+
+
+def test_a_link_answering_for_the_serving_unit_is_no_standby(monkeypatch: pytest.MonkeyPatch) -> None:
+    e = standby_setup(monkeypatch, 43)
+    sb = e.standby
+    assert sb is not None
+    sb.dial(heard(e, 20, -76))
+    e.hci.connect_result = (Link(0x41, "00:00:5e:00:53:14", 30, 0, 400), 0)  # type: ignore[attr-defined]
+    sb.tick()
+    assert sb.state == "waiting" and sb.e is None
+    assert "serving the main session" in e.stats_copy().standby_last
+
+
+def test_the_setup_gives_way_when_the_main_link_drops(monkeypatch: pytest.MonkeyPatch) -> None:
+    e = standby_setup(monkeypatch, 20)
+    sb = e.standby
+    assert sb is not None
+
+    def settle(self: mesh._Engine) -> None:
+        assert e.link is not None
+        e.link.lost = True
+        sb.keep_main()  # as the setup's waits call it
+
+    monkeypatch.setattr(mesh._Engine, "settle", settle)
+    sb.dial(heard(e, 20, -76))
+    e.hci.connect_result = (Link(0x41, "00:00:5e:00:53:14", 30, 0, 400), 0)  # type: ignore[attr-defined]
+    sb.tick()
+    assert sb.state == "waiting" and 20 not in sb.avoid and 20 not in sb.fails  # not the unit's fault
+    assert "the main link dropped" in e.stats_copy().standby_last
+    assert e.stats_copy().standby_failures == 0

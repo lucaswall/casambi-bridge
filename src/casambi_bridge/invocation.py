@@ -1,6 +1,6 @@
 """Type 7: a stream of invocation frames, operations as the mesh carries them. Laid out as casambi-bt
-0.4.0b5's parse_invocation_stream reads it (the official app's C1775b.Q). Nothing is decoded into
-events yet: the frames are logged, for a capture of what a Casambi switch sends."""
+0.4.0b5's parse_invocation_stream reads it (the official app's C1775b.Q). The frames are logged,
+and buttons' and inputs' frames become events (switch_events.py)."""
 
 from __future__ import annotations
 
