@@ -46,18 +46,16 @@ rewrite and a force push: the owner's call), and set that address in this clone'
 
 ---
 
-## RULE 1 — THE AGENT MAY SWITCH THE LIGHTS, WHEN THE CURRENT PHASE ALLOWS IT
+## RULE 1 — THE AGENT MAY SWITCH THE LIGHTS
 
 A light cannot hurt anyone, so testing on the real lights is part of the work: the agent may switch
 lights and recall scenes through any path (`POST /api/light`, `/api/group`, `/api/scene`, the
 MQTT set topics, Home Assistant's `light.*` and `scene.*` services) to verify the command path end
-to end — **once the owner has lifted the read-only phase below**. Until then, nothing that writes
-to the mesh is sent: no light, group or scene command, no network clock sync.
+to end. The owner lifted the read-only phase on 2026-11-13. People live under these lights: test on
+lights that are off where you can, keep what changes brief, and put every light back as it was.
 
 ## Where this is in its life
 
-- **Read-only.** Sessions, state reports, the page and the API run; no command goes to the lights
-  until the owner says so.
 - **MQTT off** (`MQTT_HOST` empty). Nothing reaches Home Assistant until the owner says so.
 - **Additive.** Home Assistant's own `casambi_bt` integration stays the live path for the house.
   Do not disable, reconfigure or repoint anything that depends on it; the cutover is the owner's
