@@ -856,7 +856,6 @@ def _switch_events(names: dict[int, str]) -> list[Json]:
             "number": e.index + 1,
             "type": e.type,
             "held_ms": _or_null(e.held_ms >= 0, e.held_ms),
-            "payload": e.payload if e.kind == "input" else None,
             "s_ago": ((now - e.at) & _U32) // 1000,
         }
         for e in reversed(mesh.switch_events())

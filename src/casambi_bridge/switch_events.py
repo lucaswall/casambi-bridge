@@ -1,7 +1,11 @@
-"""Casambi switches and inputs, as events: what a person did, from the invocation frames the mesh
-carries (invocation.py). A wall switch or remote sends a button event to its own unit, byte 0 bit 7
-set while the button is down; a unit with a wired input sends an input event. Home Assistant gets
-each as an event entity (ha_mqtt.py), and /api/status lists the last ones.
+"""Casambi switches' buttons, as events: what a person did, from the invocation frames the mesh
+carries (invocation.py). A wall switch or remote sends a button event from its own unit to itself,
+byte 0 bit 7 set while the button is down. Home Assistant gets each button as an event entity
+(ha_mqtt.py), and /api/status lists the last ones.
+
+Not the "notify input" frames (op 64-71, target type 18): on the house's Xpress every press was
+followed by one from the light the button controls to the switch, about 0.1-0.3 s later (2026-11-13),
+so they are the light answering the switch, not a person; they are logged, never events.
 
 Only the radio thread feeds the tracker: the main session's and the standby's frames pass the same
 copy filter first, so a press the mesh floods, or both sessions hear, is one press here.
@@ -11,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .invocation import BUTTON_EVENT_OP, BUTTON_TARGET, INPUT_TARGET, NOTIFY_INPUT_OP, Frame
+from .invocation import BUTTON_EVENT_OP, BUTTON_TARGET, Frame
 
 # Held this long or more, a release is a long one.
 LONG_PRESS_MS = 500
@@ -19,29 +23,32 @@ LONG_PRESS_MS = 500
 PRESS_MAX_MS = 60000
 # release: one whose press was not heard, so its length is unknown.
 BUTTON_EVENTS = ("press", "short_release", "long_release", "release")
-INPUT_EVENTS = ("input",)
 _U32 = 0xFFFFFFFF
 
 
 @dataclass
 class Event:
-    unit: int  # the switch's or the input's own unit
-    kind: str  # "button" or "input"
-    index: int  # 0..7: which button, which input
-    type: str  # one of BUTTON_EVENTS or INPUT_EVENTS
+    unit: int  # the switch's own unit
+    kind: str  # "button"
+    index: int  # 0..7: which button
+    type: str  # one of BUTTON_EVENTS
     at: int  # millis
     held_ms: int = -1  # a release: since the press; -1 otherwise
-    payload: str = ""  # an input's bytes, hex: their meaning is not public
+    payload: str = ""  # unused for buttons
 
 
 def decode(f: Frame) -> tuple[str, int, int, bytes] | None:
-    """(kind, unit, index, payload) for a button or input event; None for any other frame."""
+    """(kind, unit, index, payload) for a button event a switch sent itself; None for any other
+    frame."""
     target_type, unit = f.target & 0xFF, f.target >> 8
     payload = bytes(f.payload[: f.len])
-    if target_type == BUTTON_TARGET and BUTTON_EVENT_OP <= f.opcode < BUTTON_EVENT_OP + 8 and payload:
+    if (
+        target_type == BUTTON_TARGET
+        and BUTTON_EVENT_OP <= f.opcode < BUTTON_EVENT_OP + 8
+        and payload
+        and f.origin >> 8 == unit
+    ):
         return "button", unit, f.opcode - BUTTON_EVENT_OP, payload
-    if target_type == INPUT_TARGET and NOTIFY_INPUT_OP <= f.opcode < NOTIFY_INPUT_OP + 8:
-        return "input", unit, f.opcode - NOTIFY_INPUT_OP, payload
     return None
 
 
@@ -57,8 +64,6 @@ class Tracker:
         if got is None:
             return None
         kind, unit, index, payload = got
-        if kind == "input":
-            return Event(unit, kind, index, "input", at, payload=payload.hex())
         key = (unit, index)
         for k in [k for k, (t, _o) in self._down.items() if (at - t) & _U32 > PRESS_MAX_MS]:
             del self._down[k]

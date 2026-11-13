@@ -18,12 +18,30 @@ def button(unit: int, n: int, down: bool, origin: int = 0x2101) -> Frame:
     return Frame(0, BUTTON_EVENT_OP + n, origin, unit << 8 | BUTTON_TARGET, 0, -1, payload, len(payload), 5)
 
 
-def test_decode_buttons_and_inputs() -> None:
+def test_decode_buttons_a_switch_sends_itself() -> None:
     assert decode(button(33, 2, True)) == ("button", 33, 2, b"\x80\x00")
-    f = Frame(0, NOTIFY_INPUT_OP + 1, 0x0C01, 12 << 8 | INPUT_TARGET, 0, -1, b"\x01", 1, 5)
-    assert decode(f) == ("input", 12, 1, b"\x01")
+    # A notify-input frame is not a person's: the light the button controls answering the switch.
+    f = Frame(0, NOTIFY_INPUT_OP + 2, 0x0221, 33 << 8 | INPUT_TARGET, 4, -1, b"\x02\x0a", 2, 2)
+    assert decode(f) is None
+    # A button event naming a unit that did not send it is no press of that unit.
+    assert decode(button(33, 2, True, origin=0x0221)) is None
     other = Frame(0, 7, 0x0C01, 12 << 8 | 0x01, 0, -1, b"\x01", 1, 5)
     assert decode(other) is None
+
+
+def test_the_house_s_xpress_press_as_it_came() -> None:
+    """Two frames from the switch to itself, then the light's notify-input (2026-11-13)."""
+    t = Tracker()
+    frames = [
+        (Frame(0, 31, 0x217C, 33 << 8 | BUTTON_TARGET, 6, -1, bytes.fromhex("90000200"), 4, 1), 268489),
+        (Frame(0, 31, 0x2180, 33 << 8 | BUTTON_TARGET, 10, -1, bytes.fromhex("10000b00"), 4, 1), 268680),
+        (Frame(0, 66, 0x0221, 33 << 8 | INPUT_TARGET, 4, -1, bytes.fromhex("020a"), 2, 2), 268788),
+    ]
+    events = [e for f, at in frames if (e := t.feed(f, at)) is not None]
+    assert [(e.unit, e.index + 1, e.type, e.held_ms) for e in events] == [
+        (33, 3, "press", -1),
+        (33, 3, "short_release", 191),
+    ]
 
 
 def test_presses_become_short_and_long_releases() -> None:

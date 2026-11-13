@@ -235,9 +235,11 @@ reads it (the official app's `C1775b.Q`), and ending when fewer than 9 bytes rem
 - target: `unit << 8 | type`; the app names opcodes 29–36 ButtonEvent 0–7 (target type 6) and
   64–71 NotifyInput 0–7 (type 18)
 
-A button event (byte 0 bit 7 set while the button is down) and an input event become events
-(`switch_events.py`, docs/api.md "Switch events"); every frame is also logged, for a capture of what
-a Casambi switch sends. Each frame from a unit is taken once: the same origin, opcode, target and payload seen
+A button event a switch sends itself (byte 0 bit 7 set while the button is down) becomes an event
+(`switch_events.py`, docs/api.md "Switch events"). On the house's Xpress (2026-11-13) each press and
+release came as op 29+n from the switch to itself, and 0.1-0.3 s later a NotifyInput n (type 18)
+came from the light the button controls to the switch: the light answering, not a person, so it is
+not an event. Every frame is also logged, for a capture of what a Casambi switch sends. Each frame from a unit is taken once: the same origin, opcode, target and payload seen
 again within max(5 s, twice the lifetime) is a copy, counted and not logged (a release arrived
 twice, 1.35 s apart and its age grown, in fdebrus/casambi-ha PR #50). At most 16 frame lines per
 10 s; the rest are counted in a line of their own. Frames from clients are counted apart, and only

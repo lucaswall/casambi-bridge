@@ -708,10 +708,9 @@ OPENAPI: Schema = {
                     "switch_events": {
                         "type": "array",
                         "items": _OBJECT,
-                        "description": "The last 16 presses of the network's switches and inputs of its "
-                        "units, newest first: unit, name, kind (button or input), number (from 1), type "
-                        "(press, short_release, long_release, release; input), held_ms, payload (an "
-                        "input's bytes, hex), s_ago",
+                        "description": "The last 16 button events of the network's switches and remotes, "
+                        "newest first: unit, name, kind (button), number (from 1), type (press, "
+                        "short_release, long_release, release), held_ms, s_ago",
                     },
                     "faults": {
                         "type": "array",

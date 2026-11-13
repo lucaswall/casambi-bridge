@@ -68,12 +68,13 @@ all `null` until the adapter is open; `hci_errors`, failures that reopened it) a
 
 ### Switch events
 
-`switch_events[]` in `/api/status` lists the last 16 presses of the network's switches and remotes,
-and events of its units' wired inputs, newest first: the `unit` and its `name`, `kind` (`button` or
-`input`), `number` (from 1), `type`, `held_ms` and `s_ago`. A button gives `press` when it goes down
-and, when it comes up, `short_release` or `long_release` (held 500 ms or more), or `release` when
-its press was not heard. An input gives `input` with its `payload` in hex (what the bytes mean is not
-public). A press the mesh repeats, or both sessions hear, is one press. Home Assistant gets the same
+`switch_events[]` in `/api/status` lists the last 16 button events of the network's switches and
+remotes, newest first: the `unit` and its `name`, `kind` (`button`), `number` (from 1, the app's
+button event 0 as 1), `type`, `held_ms` and `s_ago`. A button gives `press` when it goes down and,
+when it comes up, `short_release` or `long_release` (held 500 ms or more), or `release` when its
+press was not heard. A press the mesh repeats, or both sessions hear, is one press. The "notify
+input" frames that follow a press come from the light the button controls, not from a person: they
+are logged, never events. Home Assistant gets the same
 as event entities ([docs/home-assistant.md](home-assistant.md)).
 
 ### Fixture faults

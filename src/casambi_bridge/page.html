@@ -185,7 +185,7 @@ async function status(){
   rows($("faults"),s.faults===null?[["-","the units have not been read yet"]]:!s.faults.length?[["none","no overheat, low battery or problem condition in the last hour","ok"]]:
    s.faults.map(f=>[f.name+" (unit "+f.unit+")",f.detail+(f.active?" · since "+ago(f.first_s_ago):" · cleared, last seen "+ago(f.last_s_ago)),f.active?"bad":"warn"]));
   rows($("switches"),!s.switch_events.length?[["-","no button or input event since the start"]]:
-   s.switch_events.map(v=>[(v.name||"unit "+v.unit)+" · "+v.kind+" "+v.number,v.type.replace("_"," ")+(v.held_ms!==null?" · held "+v.held_ms+" ms":"")+(v.payload?" · "+v.payload:"")+" · "+ago(v.s_ago)]));
+   s.switch_events.map(v=>[(v.name||"unit "+v.unit)+" · "+v.kind+" "+v.number,v.type.replace("_"," ")+(v.held_ms!==null?" · held "+v.held_ms+" ms":"")+" · "+ago(v.s_ago)]));
   groups(s.groups);lights(s.lights);scenes(s.scenes);
   $("survey").textContent=k.surveying?"Listening…":"Listen";$("survey").disabled=k.surveying;
   heard(s.heard);
