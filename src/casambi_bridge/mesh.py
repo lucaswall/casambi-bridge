@@ -370,7 +370,7 @@ WRITE_TIMEOUT_S = 10.0
 # The standby: a second session through another unit, held beside the main one (docs/radio.md).
 STANDBY_AFTER_MS = 10000  # the main session settles first
 STANDBY_SEARCH_MS = 15000  # listening beside the session for another unit's own address
-STANDBY_CONNECT_TIMEOUT_MS = 3000  # a unit heard advertising links in well under a second
+STANDBY_CONNECT_TIMEOUT_MS = 5000  # a unit heard advertising just now links in about a second
 STANDBY_RETRY_MS = (15000, 30000, 60000, 120000, 300000)  # after a search or dial that failed, or a drop
 STANDBY_AVOID_MS = 300000  # a unit whose dial failed is not dialled for the standby again this long
 # What a session is, for the main engine taking over the standby's (promote).
@@ -2342,8 +2342,10 @@ class _Standby:
 
     def search(self, now: int) -> None:
         m = self.main
+        # Full duty, as the attempt's own scan: beside a session the units advertise seldom, and a
+        # survey's 30 % heard none in 15 s where this hears one within 5 s (measured).
         try:
-            m.hci.scan_start(False, SURVEY_INTERVAL, SURVEY_WINDOW)
+            m.hci.scan_start(False, SCAN_INTERVAL, SCAN_WINDOW)
         except HciNoAnswer:
             raise
         except HciError as e:
@@ -2370,6 +2372,9 @@ class _Standby:
                     and s.unit >= 0
                     and s.unit != serving
                     and m.nodes.candidate(s, now)
+                    # Heard during this search: a unit heard before the main session linked may
+                    # have stopped advertising connectable since.
+                    and (s.seen - self.search_from) & 0xFFFFFFFF < 0x80000000
                     and not (s.unit in self.avoid and not elapsed(now, self.avoid[s.unit], STANDBY_AVOID_MS))
                     and (best is None or s.rssi > best.rssi)
                 ):

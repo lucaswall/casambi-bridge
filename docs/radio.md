@@ -60,10 +60,11 @@ the standby held when the main session was hung up, and the main redialled in 1 
 - **Another unit, always.** A unit takes one link from an adapter: a second link to the unit
   serving the main session forms and drops during service discovery. The network address is the
   serving unit's own identity, so the standby goes to another unit's own address, heard
-  advertising beside the session (a passive scan of 15 s at most), the strongest that the rules
-  under "How the target is chosen" would dial.
+  advertising beside the session during this search (a passive full-duty scan of 15 s at most:
+  beside a session units advertise seldom), the strongest that the rules under "How the target is
+  chosen" would dial.
 - **When.** 10 s after the main session is ready, when no command is waiting and no survey runs.
-  The dial blocks the radio thread for a few seconds at most (3 s to link, then the handshake and
+  The dial blocks the radio thread for a few seconds at most (5 s to link, then the handshake and
   the state burst): the main session's reports are read meanwhile, and a command that arrives
   waits for it. A failed search, dial or a dropped standby is tried again after 15 s, 30 s, 1, 2,
   then 5 min; a unit whose dial failed is not dialled for it again for 5 min.

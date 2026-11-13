@@ -76,6 +76,9 @@ def test_the_standby_is_the_strongest_other_unit_never_the_serving_one() -> None
     sb = e.standby
     assert sb is not None
     e.s.gateway_unit = 43
+    sb.search_from = mesh.millis()
+    stale = heard(e, 25, -50)  # heard before this search: it may have stopped advertising since
+    stale.seen = (sb.search_from - 1000) & 0xFFFFFFFF
     heard(e, 43, -60)  # serving the main session: one link per unit
     heard(e, -1, -55, network=True)  # its own identity
     heard(e, 39, -82)
