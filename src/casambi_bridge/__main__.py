@@ -19,8 +19,9 @@ from typing import Any
 from . import cloud, config, ha_mqtt, health, mesh, network_doc, web
 from .casambi_crypto import self_test
 from .casambi_model import Network
+from .casambi_protocol import MAX_TESTED_PROTOCOL
 from .cloud_schedule import CloudSchedule
-from .log import logerror, logline, uptime_ms
+from .log import describe, logerror, logline, uptime_ms
 from .store import Store
 
 # A refused key asks the cloud at most this often (Casambi revokes keys on any password or role
@@ -69,6 +70,12 @@ class Service:
         )
         if net.groups_skipped:
             logerror("network", f"{net.groups_skipped} groups skipped: an id outside 1-255 or taken")
+        if net.protocol > MAX_TESTED_PROTOCOL:
+            logerror(
+                "network",
+                f"protocol {net.protocol} is newer than any tested ({MAX_TESTED_PROTOCOL}): a handshake or "
+                "state that fails may be why",
+            )
         return True
 
     def load_stored(self) -> bool:
@@ -122,10 +129,16 @@ class Service:
         while not self.stop.is_set():
             asked = self.cloud_asked.is_set()
             if not self.schedule.due(millis(), asked, self.network_loaded):
-                self.cloud_asked.wait(5)
+                # Asked but not due yet: the event is set, so waiting on it would return at once.
+                (self.stop if asked else self.cloud_asked).wait(1 if asked else 5)
                 continue
             self.cloud_asked.clear()
-            self.check_cloud()
+            try:
+                self.check_cloud()
+            except Exception as e:  # the thread must outlive any one check, or no check runs again
+                self.schedule.failed(millis(), self.network_loaded)
+                self.cloud_text = f"failed: {type(e).__name__}: {e}"
+                logerror("cloud", f"check failed: {describe(e)}")
 
     def check_cloud(self) -> None:
         held = self.network.revision if self.network_loaded and not self.stale_doc else 0
@@ -190,11 +203,15 @@ class Service:
         self.shutdown()
         os._exit(0)
 
-    def shutdown(self) -> None:
+    def shutdown(self, stopped: bool = False) -> None:
+        """stopped: asked to stop by a signal, not restarting. The time until the next start is then
+        not counted as down (Store.load_health)."""
         if mesh.started():
             mesh.pause()
             mesh.wait_paused(HANG_UP_WAIT_S)
         self.note_health()
+        if stopped:
+            self.store.save_health(self.health, stopped_at=time.time())
         ha_mqtt.end()
 
     def run(self) -> int:
@@ -264,17 +281,27 @@ class Service:
                 time.sleep(RESTART_DELAY_S)
                 self.restart(self.restart_asked)
             ha_mqtt.loop()
-            if mesh.started() and mesh.heartbeat_age_ms() > mesh.LOOP_STUCK_MS:
-                logerror(
-                    "boot", f"the radio thread has not run for {mesh.heartbeat_age_ms() // 1000}s; restarting"
-                )
+            if not mesh.alive():
+                logerror("boot", "the radio thread ended; restarting")
+                self.restart("the radio thread died")
+            age = mesh.heartbeat_age_ms()
+            if age > mesh.LOOP_STUCK_MS:
+                logerror("boot", f"the radio thread has not run for {age // 1000}s; restarting")
                 self.restart("the radio thread stalled")
-        self.shutdown()
+        self.shutdown(stopped=True)
         logline("boot", "stopped")
         return 0
 
 
+def _thread_died(args: threading.ExceptHookArgs) -> None:
+    """Any thread that ends on an exception says so where /api/log and /errors show it."""
+    name = args.thread.name if args.thread is not None else "?"
+    if args.exc_value is not None:
+        logerror("boot", f"thread {name} ended: {describe(args.exc_value)}")
+
+
 def main() -> int:
+    threading.excepthook = _thread_died
     try:
         cfg = config.from_env()
     except ValueError as e:

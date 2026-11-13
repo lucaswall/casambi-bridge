@@ -65,6 +65,9 @@ def _command(summary: str, parameters: list[Schema]) -> Schema:
     }
 
 
+_NO_RADIO = _json("No network is loaded yet, so the radio has not started", _ERROR)
+
+
 def _action(
     summary: str, description: str, extra: Schema | None = None, parameters: list[Schema] | None = None
 ) -> Schema:
@@ -114,7 +117,8 @@ _PROBE_PARAMETERS = [
         "repeat",
         _int(1, 50),
         "Dials in a row, each a connect, the hold and a hang-up: link.probe.tries, links and outcomes "
-        "(one letter a dial: L linked, x never established 0x3e, t timed out, ? other)",
+        "(one letter a dial: L linked and held, d linked then dropped during the hold, x never "
+        "established 0x3e, t timed out, ? other)",
     ),
 ]
 
@@ -205,13 +209,16 @@ OPENAPI: Schema = {
                 ),
                 "description": (
                     "Top-level objects: link, heard[], answerers[], network, lights[], groups[], scenes[], "
-                    "device. Numbers that do not exist yet are null, not 0: heard[].scan_responses and "
+                    "device. Numbers that do not exist yet are null, not 0: lights[].on and brightness "
+                    "until the light has reported, groups[].on and lights_on until one of its lights has, "
+                    "heard[].scan_responses and "
                     "link.scan_responses_* are null unless the last survey was active (link.active_survey). "
                     "answerers[] lists up to 12 devices outside the network that answered a scan request in "
                     "the last active survey (address, type, rssi, answers, company id, name), strongest "
                     "first: something to probe that is not a Casambi unit. link.probe is the last POST "
-                    "/api/probe: state waiting, running or done; connected, held, error (hex, the HCI "
-                    "status when it did not connect, or the drop reason), ms, and the interval, latency "
+                    "/api/probe: state waiting, running or done; connected, held, error (hex, the "
+                    "controller's HCI status when it did not connect, or the drop reason), ms (the last "
+                    "dial's time to a link or to giving up), and the interval, latency "
                     "and timeout the link settled on in Bluetooth units; null before the first. link.phase "
                     "is one of idle, scanning, connecting, handshake, reading the state burst, ready, "
                     "waiting to retry, paused; commands go out only in ready (link.ready)."
@@ -347,11 +354,13 @@ OPENAPI: Schema = {
             "Recall a scene. Scenes have no state report to check, so a scene's ticket ends as sent.",
             [_query("id", _int(0, 255), required=True)],
         ),
-        "/api/reconnect": _action("End the Bluetooth session and start over", "Reconnecting"),
+        "/api/reconnect": _action(
+            "End the Bluetooth session and start over", "Reconnecting", {"503": _NO_RADIO}
+        ),
         "/api/connect": _action(
             "End the session and dial a given unit's own address once, or the network address",
             "Connecting",
-            {"404": _json("Not heard", _ERROR), "400": _BAD},
+            {"404": _json("Not heard", _ERROR), "400": _BAD, "503": _NO_RADIO},
             [
                 _query(
                     "via",
@@ -365,7 +374,7 @@ OPENAPI: Schema = {
             "Listen for every advertiser for a few seconds, beside the session or on the next attempt; read "
             "the result in /api/status heard[]",
             "Listening",
-            {"400": _BAD},
+            {"400": _BAD, "503": _NO_RADIO},
             [
                 _query(
                     "active",
@@ -386,6 +395,7 @@ OPENAPI: Schema = {
                 "400": _BAD,
                 "404": _json("via names a unit not heard", _ERROR),
                 "409": _json("A probe is already waiting", _ERROR),
+                "503": _NO_RADIO,
             },
             _PROBE_PARAMETERS,
         ),
@@ -431,9 +441,8 @@ OPENAPI: Schema = {
             "Bad": _json("A parameter is missing or out of range", _ERROR),
             "Unknown": _json("No such light, group or scene in this network", _ERROR),
             "Refused": _json(
-                "Not taken: the hand-off queue was full, or the radio thread never started (no network "
-                "loaded, or a bad Bluetooth address in the configuration). The ticket is real; its outcome "
-                "is refused.",
+                "Not taken: no network is loaded yet, or 64 commands already wait for the radio thread. "
+                "The ticket is real; its outcome is refused.",
                 _ERROR,
             ),
             "CrossOrigin": _json("A browser POST whose Origin is not this host", _ERROR),
@@ -483,7 +492,8 @@ OPENAPI: Schema = {
                         "type": "integer",
                         "description": (
                             "Seconds without a ready session, counted across restarts from the last "
-                            "ready moment (or the first start); 0 while ready"
+                            "ready moment (or the first start); 0 while ready. A stop by signal is not "
+                            "counted; after a crash or a kill it can overstate the outage by up to 60 s"
                         ),
                     },
                     "uptime_s": {"type": "integer"},

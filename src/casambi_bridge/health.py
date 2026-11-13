@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# While ready, the last-ready moment is written this often, so a crash loses at most this much.
-SAVE_EVERY_S = 300
+# While ready, the last-ready moment is written this often: after a crash or a kill, down_s
+# overstates the outage by at most this much (docs/api.md).
+SAVE_EVERY_S = 60
 
 
 @dataclass

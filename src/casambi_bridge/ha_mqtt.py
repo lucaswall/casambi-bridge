@@ -54,7 +54,8 @@ class _Session:
     state: str = "off"
     attempted: bool = False
     last_attempt: int = 0
-    retry_ms: int = RETRY_MIN_MS
+    retry_ms: int = RETRY_MIN_MS  # the wait after the next failure
+    wait_ms: int = RETRY_MIN_MS  # the wait before the next attempt
     connections: int = 0
     refused: str = ""  # the broker's answer to the last CONNECT, when it was a refusal
     up: bool = False
@@ -285,7 +286,7 @@ def _on_connect(client: mqtt.Client, _userdata: Any, _flags: Any, reason: Any, _
     _s.up = True
     _s.state = "connected"
     _s.last_attempt = _millis()
-    _s.retry_ms = RETRY_MIN_MS
+    _s.retry_ms = _s.wait_ms = RETRY_MIN_MS
     logline("mqtt", f"connected to {_s.host}:{_s.port}{' (reconnect)' if _s.connections > 1 else ''}")
     for t in (*_SET_TOPICS, topics.HA_STATUS):
         client.subscribe(t)
@@ -320,14 +321,15 @@ def _failed(why: str) -> None:
     _s.state = why
     # Stamped after the attempt: one that burns its whole timeout must not find the window expired.
     _s.last_attempt = _millis()
+    _s.wait_ms = _s.retry_ms
     _s.retry_ms = next_retry(_s.retry_ms)
-    logerror("mqtt", f"{_s.host}:{_s.port} {why}, retry in {_s.retry_ms // 1000}s")
+    logerror("mqtt", f"{_s.host}:{_s.port} {why}, retry in {_s.wait_ms // 1000}s")
 
 
 def _run(client: mqtt.Client) -> None:
     while not _s.stop.is_set():
         if _s.attempted:
-            wait_ms = _s.retry_ms - ((_millis() - _s.last_attempt) & _U32)
+            wait_ms = _s.wait_ms - ((_millis() - _s.last_attempt) & _U32)
             if wait_ms > 0 and _s.stop.wait(wait_ms / 1000):
                 return
         _s.attempted = True
@@ -335,13 +337,17 @@ def _run(client: mqtt.Client) -> None:
         before = _s.connections
         try:
             client.connect(_s.host, _s.port, KEEPALIVE_S)
-        except OSError as e:
-            _failed(f"connect failed ({e})")
+        except Exception as e:  # OSError, and paho's ValueError for a bad port: the thread goes on
+            _failed(f"connect failed ({type(e).__name__}: {e})")
             continue
         if _s.stop.is_set():
             client.disconnect()
             return
-        client.loop_forever()  # until the connection ends
+        try:
+            client.loop_forever()  # until the connection ends
+        except Exception as e:
+            _failed(f"connection failed ({type(e).__name__}: {e})")
+            continue
         if _s.connections == before and not _s.stop.is_set():
             _failed(f"connect refused ({_s.refused})" if _s.refused else "closed before the broker answered")
 

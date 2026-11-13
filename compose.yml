@@ -10,7 +10,13 @@ services:
     # The HCI user channel is a Bluetooth socket in the host's network namespace, and the page is
     # served on the host's own addresses.
     network_mode: host
-    cap_add: [NET_ADMIN, NET_RAW]
+    # NET_ADMIN opens the HCI user channel; CHOWN, DAC_OVERRIDE and FOWNER let root in here write the
+    # state directory as the host user who owns it. Nothing else: no raw packet sockets, no setuid.
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
     restart: unless-stopped
     env_file: .env
     environment:

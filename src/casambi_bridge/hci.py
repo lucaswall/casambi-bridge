@@ -39,6 +39,10 @@ LE_ADV_REPORT = 0x02
 LE_CONN_UPDATE = 0x03
 
 CID_ATT, CID_SIGNAL, CID_SMP = 4, 5, 6
+# Over USB, events and ACL data come on different endpoints: the peer's first packets can reach this
+# process before the LE Connection Complete that names their handle. Kept this many, and this long.
+EARLY_ACL = 8
+EARLY_ACL_MS = 2000
 
 # The status a connection that never formed reports (Core 5.4 Vol 1 Part F).
 CONN_FAILED_TO_ESTABLISH = 0x3E
@@ -65,6 +69,11 @@ def reason_name(code: int) -> str:
 
 class HciError(Exception):
     """The adapter is gone or misbehaving: the caller reopens it."""
+
+
+class HciNoAnswer(HciError):
+    """A command the controller never answered. Under the user channel the kernel neither counts
+    command credits nor times commands out, so nothing else would clear it: the adapter is reset."""
 
 
 class LinkLost(Exception):
@@ -169,10 +178,15 @@ class Hci:
         self._cmd_free = True
         self._cmd_queue: deque[bytes] = deque()
         self._cmd_result: dict[int, bytes] = {}
-        self._acl_queue: deque[tuple[int, bytes]] = deque()
+        # (handle, what is left of the frame, whether its first fragment is still to go)
+        self._acl_queue: deque[tuple[int, bytes, bool]] = deque()
         self._conn_result: tuple[int, int, str, int, int, int] | None = None
+        self._early_acl: deque[tuple[int, bytes]] = deque(maxlen=EARLY_ACL)  # (uptime ms, packet)
+        self._connecting = False  # only then is data for an unknown handle kept
         self.links: dict[int, Link] = {}
         self.on_adv: Callable[[AdvReport], None] | None = None
+        # Called on every pass of a wait: the caller's heartbeat, so a long wait is not a stall.
+        self.on_wait: Callable[[], None] | None = None
         self.scanning = False
 
     # ---------------------------------------------------------------- the socket
@@ -192,6 +206,7 @@ class Hci:
         self._cmd_queue.clear()
         self._cmd_result.clear()
         self._acl_queue.clear()
+        self._early_acl.clear()
         self._in_flight.clear()
         self.links.clear()
         self.scanning = False
@@ -258,6 +273,8 @@ class Hci:
             left = end - time.monotonic()
             if left <= 0:
                 return False
+            if self.on_wait is not None:
+                self.on_wait()
             self.pump(min(left, 0.05))
         return True
 
@@ -327,42 +344,47 @@ class Hci:
         while self._cmd_free and self._cmd_queue:
             self._cmd_free = False
             self._send(self._cmd_queue.popleft())
+        # One fragment per credit: a frame longer than the controller's buffers goes out as credits
+        # come back, and frames stay in order.
         while self._credits > 0 and self._acl_queue:
-            handle, frame = self._acl_queue.popleft()
+            handle, frame, first = self._acl_queue[0]
             if handle not in self.links:
+                self._acl_queue.popleft()
                 continue
-            pb = 0x0000
-            while frame:
-                part, frame = frame[: self.acl_mtu], frame[self.acl_mtu :]
-                self._send(struct.pack("<BHH", PKT_ACL, handle | pb, len(part)) + part)
-                self._credits -= 1
-                self._in_flight[handle] = self._in_flight.get(handle, 0) + 1
-                pb = 0x1000
+            part, rest = frame[: self.acl_mtu], frame[self.acl_mtu :]
+            pb = 0x0000 if first else 0x1000
+            self._send(struct.pack("<BHH", PKT_ACL, handle | pb, len(part)) + part)
+            self._credits -= 1
+            self._in_flight[handle] = self._in_flight.get(handle, 0) + 1
+            if rest:
+                self._acl_queue[0] = (handle, rest, False)
+            else:
+                self._acl_queue.popleft()
 
     def cmd_nowait(self, ogf: int, ocf: int, params: bytes = b"") -> None:
         op = (ogf << 10) | ocf
         self._cmd_queue.append(struct.pack("<BHB", PKT_CMD, op, len(params)) + params)
 
-    def cmd(self, ogf: int, ocf: int, params: bytes = b"", timeout: float = 3.0, what: str = "") -> bytes:
-        """The return parameters; raises HciError when the adapter does not answer or refuses."""
+    def issue(self, ogf: int, ocf: int, params: bytes = b"", timeout: float = 3.0, what: str = "") -> bytes:
+        """The command's answer, status byte first. A command never answered leaves the controller's
+        command slot taken for good, so it raises HciNoAnswer and the caller resets the adapter."""
         op = (ogf << 10) | ocf
         self._cmd_result.pop(op, None)
         self.cmd_nowait(ogf, ocf, params)
         if not self.wait(lambda: op in self._cmd_result, timeout):
-            raise HciError(f"no answer to {what or hex(op)}")
-        r = self._cmd_result.pop(op)
+            raise HciNoAnswer(f"no answer to {what or hex(op)}")
+        return self._cmd_result.pop(op)
+
+    def cmd(self, ogf: int, ocf: int, params: bytes = b"", timeout: float = 3.0, what: str = "") -> bytes:
+        """The return parameters; raises HciError when the adapter does not answer or refuses."""
+        r = self.issue(ogf, ocf, params, timeout, what)
         if r and r[0] != 0:
-            raise HciError(f"{what or hex(op)} refused: status 0x{r[0]:02x}")
+            raise HciError(f"{what or hex((ogf << 10) | ocf)} refused: status 0x{r[0]:02x}")
         return r
 
     def try_cmd(self, ogf: int, ocf: int, params: bytes = b"", timeout: float = 3.0) -> bytes | None:
-        """As cmd, but a refusal or no answer is None rather than an error."""
-        op = (ogf << 10) | ocf
-        self._cmd_result.pop(op, None)
-        self.cmd_nowait(ogf, ocf, params)
-        if not self.wait(lambda: op in self._cmd_result, timeout):
-            return None
-        r = self._cmd_result.pop(op)
+        """As cmd, but a refusal is None rather than an error. No answer still raises HciNoAnswer."""
+        r = self.issue(ogf, ocf, params, timeout)
         return r if r and r[0] == 0 else None
 
     # ---------------------------------------------------------------- scanning
@@ -386,10 +408,22 @@ class Hci:
     def connect(
         self, address: str, address_type: int, p: ConnParams, timeout: float
     ) -> tuple[Link | None, int]:
-        """(link, 0) when the controller reports the connection, else (None, HCI status), -1 for no
-        answer in time. A link can still turn out never established: it drops with 0x3E."""
+        """(link, 0) when the controller reports the connection, else (None, HCI status): the
+        controller's refusal, or the connection's failure, -1 for no connection in time. A link can
+        still turn out never established: it drops with 0x3E."""
         self.scan_stop()
         self._conn_result = None
+        self._early_acl.clear()
+        self._connecting = True
+        try:
+            return self._connect(address, address_type, p, timeout)
+        finally:
+            self._connecting = False
+            self._early_acl.clear()
+
+    def _connect(
+        self, address: str, address_type: int, p: ConnParams, timeout: float
+    ) -> tuple[Link | None, int]:
         prm = struct.pack(
             "<HHBB6sBHHHHHH",
             p.scan_interval,
@@ -405,9 +439,9 @@ class Hci:
             0,
             0,
         )
-        r = self.try_cmd(0x08, 0x000D, prm)
-        if r is None:
-            return None, 0x0C
+        r = self.issue(0x08, 0x000D, prm, what="LE create connection")
+        if not r or r[0] != 0:
+            return None, r[0] if r else 0x1F
         if not self.wait(lambda: self._conn_result is not None, timeout):
             self.try_cmd(0x08, 0x000E)  # cancel; the controller then reports status 0x02
             self.wait(lambda: self._conn_result is not None, 2.0)
@@ -424,7 +458,17 @@ class Hci:
             return None, st
         link = Link(handle, peer, itv, lat, to, timeout_asked=p.timeout)
         self.links[handle] = link
+        self._take_early_acl(handle)
         return link, 0
+
+    def _take_early_acl(self, handle: int) -> None:
+        now = uptime_ms() & 0xFFFFFFFF
+        early, self._early_acl = list(self._early_acl), deque(maxlen=EARLY_ACL)
+        for at, p in early:
+            if ((now - at) & 0xFFFFFFFF) < EARLY_ACL_MS and struct.unpack_from("<H", p, 1)[
+                0
+            ] & 0x0FFF == handle:
+                self._acl(p)
 
     def _late_result(self) -> tuple[int, int, str, int, int, int] | None:
         return self._conn_result
@@ -450,12 +494,16 @@ class Hci:
     # ---------------------------------------------------------------- L2CAP and ATT
 
     def send_l2(self, link: Link, cid: int, payload: bytes) -> None:
-        self._acl_queue.append((link.handle, struct.pack("<HH", len(payload), cid) + payload))
+        self._acl_queue.append((link.handle, struct.pack("<HH", len(payload), cid) + payload, True))
 
     def _acl(self, p: bytes) -> None:
+        if len(p) < 5:
+            return
         hf, n = struct.unpack_from("<HH", p, 1)
         link = self.links.get(hf & 0x0FFF)
         if link is None:
+            if self._connecting:
+                self._early_acl.append((uptime_ms() & 0xFFFFFFFF, p))
             return
         data = p[5 : 5 + n]
         if (hf >> 12) & 3 == 2:

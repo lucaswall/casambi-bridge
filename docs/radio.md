@@ -9,15 +9,21 @@ HCI user channel (`HCI_CHANNEL_USER`), which gives one process the whole control
 - **No bluetoothd.** While BlueZ holds the adapter the channel refuses to open (`Device or resource
   busy`); the service logs that and tries again every 30 s. On a host that uses Bluetooth for
   anything else, give the service a second adapter and set `HCI_DEV`.
-- **No root on the host.** Opening the channel needs `CAP_NET_ADMIN`; the container is granted it
-  (with `CAP_NET_RAW` and the host's network namespace, where the Bluetooth sockets live), so the
-  host user needs only Docker.
+- **No root on the host.** Opening the channel needs `CAP_NET_ADMIN`. The container drops every
+  other capability but the three it needs to write its state directory as the host user's
+  (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`), runs read-only with no new privileges, and shares the host's
+  network namespace, where the Bluetooth sockets live; the host user needs only Docker.
 - **One process at a time.** Raw-HCI tools, `btmgmt` and the service exclude each other: stop the
   service (`make stop`) before using the adapter for anything else.
 
-The adapter is reset when the service starts, and reopened when it errors or disappears
-(`device.adapter.hci_errors` counts those). Its address, HCI version and manufacturer are in
-`/api/status` under `device.adapter`.
+The adapter is reset when the service starts, and reopened when it errors, disappears or leaves
+a command unanswered (`device.adapter.hci_errors` counts those): under the user channel the kernel
+neither counts command credits nor times commands out, so a lost answer would otherwise hold the
+command queue for good. Its address, HCI version and manufacturer are in `/api/status` under
+`device.adapter`. ACL data goes out one fragment per buffer the controller has free, so an adapter
+with small buffers takes a long frame as they come back; data that reaches the service ahead of
+the connection event naming its handle (events and data travel on separate USB endpoints) is kept
+for that link.
 
 ## The link
 
@@ -28,7 +34,7 @@ The adapter is reset when the service starts, and reopened when it errors or dis
 | Supervision timeout | 4 s | the gateway asks for 1 s; the longer one is kept, as the firmware did |
 | ATT MTU | 247 asked | units answer 158 |
 | Connect timeout | 8 s | then the request is cancelled |
-| Redial | 0, 1, 1, 2, 5, 10, 15 s after failures in a row | the official app redials about 1 s after any failure |
+| Redial | 1, 1, 2, 5, 10, 15 s after failures in a row | the official app redials about 1 s after any failure |
 
 The gateway asks for its own parameters over L2CAP right after connecting; they are accepted
 with the longer timeout. A refusal has never met a Casambi unit, and nRF5's `ble_conn_params`

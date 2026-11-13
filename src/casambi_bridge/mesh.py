@@ -15,6 +15,7 @@ import struct
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -98,6 +99,7 @@ from .hci import (
     ConnParams,
     Hci,
     HciError,
+    HciNoAnswer,
     Link,
     LinkLost,
     format_address,
@@ -114,7 +116,7 @@ from .invocation import (
     is_client_frame,
     parse_invocations,
 )
-from .log import logerror, logline, uptime_ms
+from .log import describe, logerror, logline, uptime_ms
 from .timing import elapsed
 
 
@@ -341,11 +343,17 @@ LATENCY = 0
 SUPERVISION = 400  # 4 s
 MTU = 247
 # The official Android app redials about 1 s after any failure, with no limit (docs/protocol.md).
-BACKOFF_MS = (0, 1000, 1000, 2000, 5000, 10000, 15000)
+# Indexed by failures in a row, the first failure at 0.
+BACKOFF_MS = (1000, 1000, 2000, 5000, 10000, 15000)
 RESCAN_AFTER = 3  # failures in a row before an attempt scans first
 RSSI_EVERY_MS = 10000
-TRIES = 3  # writes and first reads, 0.5 s apart, as casambi-bt's send()
+TRIES = 3  # first reads, and writes answered with an ATT error, 0.5 s apart, as casambi-bt's send()
 RETRY_MS = 500
+# A write is answered in tens of ms. One unanswered this long ends the session rather than going
+# again: a second request while the first can still be answered pairs answers with the wrong writes.
+WRITE_TIMEOUT_S = 10.0
+HANDOFF_COMMANDS = 64
+EARLY_STATES = 8  # unit-state packets kept while waiting for the authentication answer  # taken from the web and MQTT threads, not yet by the radio thread
 SLOW_WRITE_MS = 300
 SLOW_CONFIRM_MS = 500  # ten times the 54 ms a field echo took (casambi-bt-hass#41)
 FRAME_LINES = 16
@@ -360,6 +368,27 @@ CHAR_UUID_LE = bytes(reversed(uuid.UUID(AUTH_CHAR_UUID).bytes))  # ATT carries U
 
 def millis() -> int:
     return uptime_ms() & 0xFFFFFFFF
+
+
+def age_ms(now: int, then: int) -> int:
+    """now - then on the 32-bit clock. A stamp another thread wrote after `now` was read is 0, not a
+    wrap to 49 days."""
+    d = (now - then) & 0xFFFFFFFF
+    return 0 if d >= 0x80000000 else d
+
+
+# The journal outlives the engine: a command refused before any network is loaded still gets a
+# ticket, and the ticket reads as refused.
+_journal_lock = threading.Lock()
+_journal = CommandJournal()
+_tickets = 0
+
+
+def _next_ticket() -> int:
+    global _tickets
+    with _journal_lock:
+        _tickets = (_tickets + 1) & 0xFFFFFFFF or 1
+        return _tickets
 
 
 def form_name(f: KexForm) -> str:
@@ -379,6 +408,7 @@ class _Engine:
         self.net = network
         self.address = address.lower()
         self.hci = Hci(0)
+        self.hci.on_wait = self.beat
         self.stats_lock = threading.Lock()
         self.s = Stats()
         self.adv: list[AdvSlot] = [AdvSlot() for _ in range(MAX_ADVERTISERS)]
@@ -390,10 +420,9 @@ class _Engine:
         self.policy = LinkPolicy()
         self.pending = PendingCommands()
         self.confirm = Confirmations()
-        self.journal_lock = threading.Lock()
-        self.journal = CommandJournal()
-        self.tickets = 0
-        self.cmd_queue: queue.SimpleQueue[Command] = queue.SimpleQueue()
+        self.journal_lock = _journal_lock
+        self.journal = _journal
+        self.cmd_queue: queue.Queue[Command] = queue.Queue(maxsize=HANDOFF_COMMANDS)
         self.touch = [0] * max(1, len(network.units))
         self.scene_seq = 0
         self.copies = CopyFilter()
@@ -423,6 +452,7 @@ class _Engine:
         self.reply_written = False
         self.never_linked = False
         self.kex_why = ""
+        self.failed_end: End | None = None  # what ended the session, when a step failed on it
         self.why = ""
         self.via_unit = NO_UNIT
         self.timed_out = False
@@ -493,9 +523,7 @@ class _Engine:
         self.heartbeat = millis()
 
     def next_ticket(self) -> int:
-        with self.journal_lock:
-            self.tickets = (self.tickets + 1) & 0xFFFFFFFF or 1
-            return self.tickets
+        return _next_ticket()
 
     def journal_finish(self, ticket: int, o: Outcome) -> None:
         with self.journal_lock:
@@ -599,6 +627,20 @@ class _Engine:
                 self.hci.pump(0.05)
             else:
                 time.sleep(0.05)
+
+    def rest(self, ms: int) -> None:
+        """Waits with the adapter closed: held commands still expire, and a pause still ends it."""
+        end = time.monotonic() + ms / 1000
+        while time.monotonic() < end and not self.pause_flag.is_set():
+            self.beat()
+            self.absorb_commands()
+            time.sleep(0.1)
+
+    def adapter_failed(self, e: Exception, doing: str) -> None:
+        self.hci_errors += 1
+        self.adapter_info.hci_errors = self.hci_errors
+        logerror("mesh", f"the adapter failed {doing}: {e}; reopening it")
+        self.hci.close()
 
     # ------------------------------------------------------------------ advertisements
 
@@ -718,6 +760,8 @@ class _Engine:
             self.ask_for_answers(active)
         try:
             self.hci.scan_start(active and full, SCAN_INTERVAL, SCAN_WINDOW)
+        except HciNoAnswer:
+            raise
         except HciError as e:
             self.fail(f"the scan would not start: {e}")
         if full:
@@ -799,7 +843,7 @@ class _Engine:
         if link is None:
             self.never_linked = status in (CONN_FAILED_TO_ESTABLISH, -1)
             what = "no answer in time" if status == -1 else reason_name(status)
-            self.fail(f"connect failed (0x{status & 0xFF:02x}) after {millis() - start}ms: {what}")
+            self.fail(f"connect failed (0x{status & 0xFF:02x}) after {age_ms(millis(), start)}ms: {what}")
         assert link is not None
         self.link = link
         try:
@@ -816,60 +860,105 @@ class _Engine:
 
     def discover(self) -> None:
         """MTU, then the Casambi characteristic and its CCCD, found afresh each time: their handles
-        differ between units ("Handle: 8" in casambi-bt-hass#41, "Handle: 9" in #94)."""
+        differ between units ("Handle: 8" in casambi-bt-hass#41, "Handle: 9" in #94). Looked for in
+        service 0xFE4D first and then, as the firmware did, across every handle."""
         link, hci = self.link, self.hci
         assert link is not None
         r = hci.att_request(link, struct.pack("<BH", 0x02, MTU), 0x03)
-        if r[0] == 0x03:
-            link.mtu = min(MTU, struct.unpack_from("<H", r, 1)[0])
-        start, svc = 1, None
-        while start <= 0xFFFF and svc is None:
-            r = hci.att_request(link, struct.pack("<BHHH", 0x10, start, 0xFFFF, 0x2800), 0x11)
-            if r[0] != 0x11:
-                break
-            n, last = r[1], start
-            for i in range(2, len(r) - n + 1, n):
-                s, e = struct.unpack_from("<HH", r, i)
-                if r[i + 4 : i + n] == struct.pack("<H", SERVICE_UUID):
-                    svc = (s, e)
-                last = e
-            if last >= 0xFFFF:
-                break
-            start = last + 1
-        if svc is None:
-            self.fail("connected, but the gateway has no Casambi service")
-        assert svc is not None
-        chars: list[tuple[int, int, int, bytes]] = []
-        start = svc[0]
-        while start <= svc[1]:
-            r = hci.att_request(link, struct.pack("<BHHH", 0x08, start, svc[1], 0x2803), 0x09)
-            if r[0] != 0x09:
-                break
-            n = r[1]
-            for i in range(2, len(r) - n + 1, n):
-                dh, props, vh = struct.unpack_from("<HBH", r, i)
-                chars.append((dh, props, vh, bytes(r[i + 5 : i + n])))
-                start = dh + 1
+        if r[0] == 0x03 and len(r) >= 3:
+            link.mtu = max(23, min(MTU, struct.unpack_from("<H", r, 1)[0]))
+        svc = self.find_service()
+        chars = self.find_chars(*svc) if svc is not None else []
+        last = svc[1] if svc is not None else 0xFFFF
+        if not any(c[3] == CHAR_UUID_LE for c in chars):
+            chars, last = self.find_chars(1, 0xFFFF), 0xFFFF
+            if svc is not None and any(c[3] == CHAR_UUID_LE for c in chars):
+                logline("mesh", "the Casambi characteristic is outside service 0xFE4D")
         for k, (_dh, props, vh, uu) in enumerate(chars):
             if uu != CHAR_UUID_LE:
                 continue
-            end = chars[k + 1][0] - 1 if k + 1 < len(chars) else svc[1]
-            cccd = 0
-            if vh + 1 <= end:
-                r = hci.att_request(link, struct.pack("<BHH", 0x04, vh + 1, end), 0x05)
-                if r[0] == 0x05 and r[1] == 1:
-                    for i in range(2, len(r) - 3, 4):
-                        h, u16 = struct.unpack_from("<HH", r, i)
-                        if u16 == 0x2902:
-                            cccd = h
+            end = chars[k + 1][0] - 1 if k + 1 < len(chars) else last
+            cccd = self.find_cccd(vh + 1, end) if vh + 1 <= end else 0
             if not cccd:
                 self.fail("the Casambi characteristic has no notification descriptor")
             self.vh, self.cccd = vh, cccd
             self.write_with_response = bool(props & 0x08)
             return
+        if svc is None:
+            self.fail("connected, but the gateway has no Casambi service")
         self.fail("connected, but the gateway has no Casambi characteristic")
 
+    def find_service(self) -> tuple[int, int] | None:
+        """The handle range of service 0xFE4D. A reply too short for its own entry length ends the
+        search: the peer's lengths are never trusted to index with."""
+        link, hci = self.link, self.hci
+        assert link is not None
+        start = 1
+        while start <= 0xFFFF:
+            r = hci.att_request(link, struct.pack("<BHHH", 0x10, start, 0xFFFF, 0x2800), 0x11)
+            if r[0] != 0x11 or len(r) < 2 or r[1] < 6:
+                return None
+            n, top = r[1], start - 1
+            for i in range(2, len(r) - n + 1, n):
+                first, end = struct.unpack_from("<HH", r, i)
+                if r[i + 4 : i + n] == struct.pack("<H", SERVICE_UUID):
+                    return first, end
+                top = max(top, end)
+            if top < start or top >= 0xFFFF:
+                return None
+            start = top + 1
+        return None
+
+    def find_chars(self, lo: int, hi: int) -> list[tuple[int, int, int, bytes]]:
+        """(declaration handle, properties, value handle, UUID as ATT carries it) of each
+        characteristic declared between lo and hi."""
+        link, hci = self.link, self.hci
+        assert link is not None
+        chars: list[tuple[int, int, int, bytes]] = []
+        start = lo
+        while start <= hi:
+            r = hci.att_request(link, struct.pack("<BHHH", 0x08, start, hi, 0x2803), 0x09)
+            if r[0] != 0x09 or len(r) < 2 or r[1] < 7:
+                break
+            n, top = r[1], start - 1
+            for i in range(2, len(r) - n + 1, n):
+                dh, props, vh = struct.unpack_from("<HBH", r, i)
+                chars.append((dh, props, vh, bytes(r[i + 5 : i + n])))
+                top = max(top, dh)
+            if top < start or top >= hi:
+                break
+            start = top + 1
+        return chars
+
+    def find_cccd(self, first: int, last: int) -> int:
+        """The characteristic's notification descriptor, across every page of the answer and both
+        UUID formats; 0 when there is none before the next declaration."""
+        link, hci = self.link, self.hci
+        assert link is not None
+        start = first
+        while start <= last:
+            r = hci.att_request(link, struct.pack("<BHH", 0x04, start, last), 0x05)
+            if r[0] != 0x05 or len(r) < 2 or r[1] not in (1, 2):
+                return 0
+            size = 4 if r[1] == 1 else 18
+            top = start - 1
+            for i in range(2, len(r) - size + 1, size):
+                h = struct.unpack_from("<H", r, i)[0]
+                top = max(top, h)
+                if size == 4:
+                    u16 = struct.unpack_from("<H", r, i + 2)[0]
+                    if u16 == 0x2902:
+                        return h
+                    if u16 in (0x2800, 0x2801, 0x2803):
+                        return 0
+            if top < start or top >= last:
+                return 0
+            start = top + 1
+        return 0
+
     def write(self, data: bytes, timed: bool = False) -> bool:
+        """With a response: tried again only when the gateway answers with an ATT error. One left
+        unanswered for WRITE_TIMEOUT_S fails, and the session with it."""
         link = self.link
         assert link is not None
         for i in range(TRIES):
@@ -879,20 +968,27 @@ class _Engine:
                 self.beat()
                 time.sleep(RETRY_MS / 1000)
             start = millis()
+            answered = True
             try:
                 if self.write_with_response:
-                    r = self.hci.att_request(link, struct.pack("<BH", 0x12, self.vh) + data, 0x13, 5.0)
+                    r = self.hci.att_request(
+                        link, struct.pack("<BH", 0x12, self.vh) + data, 0x13, WRITE_TIMEOUT_S
+                    )
                     ok = r[0] == 0x13
                 else:
                     self.hci.att_write_command(link, self.vh, data)
                     self.hci.pump(0)
                     ok = True
-            except (LinkLost, TimeoutError):
+            except LinkLost:
                 ok = False
+            except TimeoutError:
+                ok = answered = False
             if timed:
-                self.note_write(millis() - start)
+                self.note_write(age_ms(millis(), start))
             if ok:
                 return True
+            if not answered:
+                return False
         return False
 
     def note_write(self, ms: int) -> None:
@@ -922,6 +1018,10 @@ class _Engine:
         self.set_phase(Phase.Handshake)
         link, hci, net = self.link, self.hci, self.net
         assert link is not None
+        # The last answer stays shown until the next one is due: a refusal or a proof that did not
+        # match is otherwise gone before anyone can read it.
+        with self.stats_lock:
+            self.s.auth_bytes = self.s.auth_code = self.s.auth_role = self.s.auth_proof = -1
         start = millis()
         first = b""
         reads = 0
@@ -975,7 +1075,9 @@ class _Engine:
         assert got is not None
         peer = parse_device_pubkey(got[1])
         if peer is None:
-            self.fail(f"expected the gateway's public key, got type {got[1][0]:02x}, {len(got[1])} bytes")
+            self.fail(
+                f"expected the gateway's public key, got type {got[1][:1].hex() or '--'}, {len(got[1])} bytes"
+            )
         assert peer is not None
         exchanged = exchange(peer[0], peer[1])
         if exchanged is None:
@@ -996,7 +1098,9 @@ class _Engine:
         assert got is not None
         if not is_key_exchange_ack(got[1]):
             self.kex_why = "refused"
-            self.fail(f"the gateway refused the key exchange: type {got[1][0]:02x}, {len(got[1])} bytes")
+            self.fail(
+                f"the gateway refused the key exchange: type {got[1][:1].hex() or '--'}, {len(got[1])} bytes"
+            )
 
         digest = auth_digest(net.key, self.nonce, self.key)
         packet = auth_packet(net.key_id, digest)
@@ -1008,10 +1112,20 @@ class _Engine:
             self.fail_after_reply("no answer", "the gateway did not answer the authentication")
         assert got is not None
         at, rx = got
+        body = self.open_answer(rx)
+        # The app reads a 06 here as unit state, never as the answer: kept for after the answer.
+        early: list[tuple[int, bytes]] = []
+        while body is not None and body[:1] == bytes((Packet.UnitState,)) and len(early) < EARLY_STATES:
+            early.append((at, rx))
+            got = self.wait_rx()
+            if got is None:
+                self.fail_after_reply(
+                    "no answer", "the gateway sent unit states but no authentication answer"
+                )
+            assert got is not None
+            at, rx = got
+            body = self.open_answer(rx)
         answered = millis()
-        body = None
-        if len(rx) >= HEADER_LEN + MAC_LEN:
-            body = decrypt_and_verify(self.key, incoming_nonce(self.nonce, rx[:4]), rx)
         # The MAC is keyed on the session key alone, so it verifies whatever network key was sent;
         # the body says whether the key was taken (role 0 is not) and proves the gateway knows it.
         if body is None:
@@ -1041,20 +1155,21 @@ class _Engine:
                 )
             except _Fail:
                 return End.Refused
+        code = f"{body[0]:02x}" if body else "--"
         # The official Android app 3.21.1 ends a session whose gateway cannot prove it holds the
-        # network key; the proof matched a real gateway from this host's adapter.
+        # network key, and so does this: without the proof, any device that runs the key exchange
+        # would be taken for the network. A real gateway's answer proved it from this host's adapter.
+        if verdict != AuthAnswer.Accepted:
+            self.kex_why = "unexpected authentication answer"
+            self.fail(f"unexpected authentication answer {code}, {len(body)} bytes")
+        if proof == -1:
+            self.kex_why = "no gateway proof"
+            self.fail(f"the gateway's answer carries no proof of the network key ({len(body)} bytes)")
         if proof == 0:
             self.kex_why = "gateway proof mismatched"
             self.fail("the gateway's proof of the network key did not match")
-        if verdict == AuthAnswer.Accepted:
-            self.refresh = False
-        code = f"{body[0]:02x}" if body else "--"
-        if verdict == AuthAnswer.Unexpected:
-            logerror(
-                "mesh",
-                f"unexpected authentication answer {code}, {len(body)} bytes: continuing as casambi-bt does",
-            )
-        elif len(body) != AUTH_ANSWER_LEN:
+        self.refresh = False
+        if len(body) != AUTH_ANSWER_LEN:
             logline("mesh", f"authentication answer of {len(body)} bytes, {AUTH_ANSWER_LEN} expected")
         self.out_counter = 2
         self.in_counter = struct.unpack_from("<I", rx)[0]
@@ -1068,16 +1183,32 @@ class _Engine:
         self.node_log_lines = 0
         with self.stats_lock:
             self.s.longest_gap_ms = 0
-        access = ""
-        if role >= 0:
-            name = access_name(role) or "unknown role"
-            access = f", access {name}" + (", gateway proof matched" if proof == 1 else "")
+        if early:
+            self.take_early(early)
+        access = f", access {access_name(role) or 'unknown role'}, gateway proof matched"
         logline(
             "mesh",
-            f"handshake with unit {info.unit} in {answered - start}ms: version byte {first[1]:02x}, key exchange: "
+            f"handshake with unit {info.unit} in {age_ms(answered, start)}ms: version byte {first[1]:02x}, key exchange: "
             f"{form_name(form)}, authentication answer {code}, {len(body)} bytes{access}",
         )
         return End.Failed
+
+    def open_answer(self, rx: bytes) -> bytes | None:
+        if len(rx) < HEADER_LEN + MAC_LEN:
+            return None
+        return decrypt_and_verify(self.key, incoming_nonce(self.nonce, rx[:4]), rx)
+
+    def take_early(self, early: list[tuple[int, bytes]]) -> None:
+        """Unit states that came before the authentication answer, read as the session's first:
+        their counters are below the answer's, so the replay check starts below them."""
+        answer_counter, answer_at = self.in_counter, self.valid_at
+        self.in_counter = (struct.unpack_from("<I", early[0][1])[0] - 1) & 0xFFFFFFFF
+        self.valid_at = early[0][0]
+        for at, rx in early:
+            self.handle(at, rx)
+        self.in_counter = max(self.in_counter, answer_counter)
+        self.valid_at = answer_at
+        logline("mesh", f"{len(early)} unit-state packets came before the authentication answer")
 
     # ------------------------------------------------------------------ operations
 
@@ -1524,12 +1655,14 @@ class _Engine:
         assert link is not None
         if link.lost:
             if during:
+                self.failed_end = End.Dropped
                 self.fail(f"the link dropped {during} (0x{link.reason:02x}): {reason_name(link.reason)}")
             return End.Dropped
         if self.pause_flag.is_set() or self.reconnect_flag.is_set():
             return End.Asked
         if self.bad_in_row >= DESYNC_AFTER:
             if during:
+                self.failed_end = End.Desynchronised
                 self.fail(f"session desynchronised {during}: {DESYNC_AFTER} bad MACs in a row")
             return End.Desynchronised
         return None
@@ -1563,6 +1696,8 @@ class _Engine:
         self.ask_for_answers(active)
         try:
             self.hci.scan_start(active, SURVEY_INTERVAL, SURVEY_WINDOW)
+        except HciNoAnswer:
+            raise
         except HciError as e:
             self.survey_asks = False
             logerror("mesh", f"the survey scan would not start: {e}")
@@ -1578,7 +1713,11 @@ class _Engine:
         )
 
     def end_survey(self) -> None:
-        self.hci.scan_stop()
+        if self.hci.sock is not None:
+            self.hci.scan_stop()
+        self.survey_ended()
+
+    def survey_ended(self) -> None:
         self.surveying = False
         with self.stats_lock:
             self.s.surveying = False
@@ -1639,11 +1778,19 @@ class _Engine:
             self.hci.pump(0 if self.pending.count() else 0.02)
             self.drain()
             c = self.pending.pop(millis(), self.back_at) if not link.lost else None
-            if c is not None and not self.execute(c):
-                with self.journal_lock:
-                    self.journal.write_failed(c.ticket)
-                self.pending.requeue(c)
-                return End.Dropped if link.lost else End.WriteFailed
+            if c is not None:
+                # An exception (the adapter failed under the write) leaves it unsent too: the
+                # command may yet go on the next session.
+                sent = False
+                try:
+                    sent = self.execute(c)
+                finally:
+                    if not sent:
+                        with self.journal_lock:
+                            self.journal.write_failed(c.ticket)
+                        self.pending.requeue(c)
+                if not sent:
+                    return End.Dropped if link.lost else End.WriteFailed
             self.expire_confirmations()
             if elapsed(millis(), self.last_rssi, RSSI_EVERY_MS):
                 self.last_rssi = millis()
@@ -1661,7 +1808,8 @@ class _Engine:
             self.s.kex_form = self.policy.form()
             self.s.kex_locked = self.policy.locked()
 
-    def ended(self, end: End) -> None:
+    def ended(self, end: End, cause: str = "") -> None:
+        """cause: what dropped the session, when it was not the link (the adapter failed)."""
         lasted = (millis() - self.ready_since) & 0xFFFFFFFF
         secs = lasted // 1000
         link = self.link
@@ -1673,7 +1821,7 @@ class _Engine:
             gap = self.s.longest_gap_ms
         text = ""
         if end == End.Dropped:
-            text = f"{reason_name(reason)} (0x{reason:02x}) after {secs}s"
+            text = f"{cause or f'{reason_name(reason)} (0x{reason:02x})'} after {secs}s"
         elif end == End.Desynchronised:
             text = f"session desynchronised: {DESYNC_AFTER} bad MACs in a row, after {secs}s"
         elif end == End.WriteFailed:
@@ -1703,16 +1851,17 @@ class _Engine:
     def hang_up(self) -> None:
         self.ready_flag = False
         self.settling_flag = False
-        if self.surveying:
-            self.end_survey()
         link, self.link = self.link, None
-        if link is not None and self.hci.sock is not None:
-            try:
+        try:
+            if self.surveying:
+                self.end_survey()
+            if link is not None and self.hci.sock is not None:
                 self.hci.disconnect(link)
-            except HciError as e:
-                logerror("mesh", f"hanging up: {e}")
+        except HciError as e:
+            self.adapter_failed(e, "hanging up")
+        if self.surveying:
+            self.survey_ended()
         with self.stats_lock:
-            self.s.auth_bytes = self.s.auth_code = self.s.auth_role = self.s.auth_proof = -1
             self.s.interval_us = self.s.supervision_ms = self.s.mtu = 0
 
     def after_nodes(self, a: Attempt) -> None:
@@ -1775,37 +1924,43 @@ class _Engine:
         params = ConnParams(
             p.interval_min, p.interval_max, p.latency, p.timeout, p.scan_interval, p.scan_window
         )
-        start = millis()
-        for i in range(max(1, min(p.repeat, 50))):
-            if self.pause_flag.is_set():
-                break
-            start = millis()
-            link, status = self.hci.connect(p.addr, p.type, params, CONNECT_TIMEOUT_MS / 1000)
-            r.tries += 1
-            outcome = "L"
-            if link is not None:
-                self.hci.wait(lambda lk=link: lk.lost, min(1.0, p.hold_ms / 1000))  # type: ignore[misc]
-            if link is not None and not link.lost:
-                r.connected = True
-                r.links += 1
-                r.interval, r.latency, r.timeout = link.interval, link.latency, link.timeout
-                self.hci.wait(lambda lk=link: lk.lost, max(0.0, p.hold_ms / 1000 - 1.0))  # type: ignore[misc]
-                r.held = not link.lost
-                if not r.held:
-                    r.error, outcome = link.reason, "d"
-                self.hci.disconnect(link)
-            else:
-                r.error = link.reason if link is not None else status
-                outcome = "x" if r.error == CONN_FAILED_TO_ESTABLISH else "t" if r.error == -1 else "?"
+        hold = p.hold_ms / 1000
+
+        def ends(link: Link) -> Callable[[], bool]:
+            return lambda: link.lost or self.pause_flag.is_set()
+
+        try:
+            for _ in range(max(1, min(p.repeat, 50))):
+                if self.pause_flag.is_set():
+                    break
+                self.beat()
+                self.absorb_commands()
+                start = millis()
+                link, status = self.hci.connect(p.addr, p.type, params, CONNECT_TIMEOUT_MS / 1000)
+                # The last dial's time to a link (or to giving up), as the firmware reported it.
+                r.ms = age_ms(millis(), start)
+                r.tries += 1
+                outcome = "L"
                 if link is not None:
-                    r.links += 0
-            if i < 50:
+                    self.hci.wait(ends(link), min(1.0, hold))
+                if link is not None and not link.lost:
+                    r.connected = True
+                    r.links += 1
+                    r.interval, r.latency, r.timeout = link.interval, link.latency, link.timeout
+                    self.hci.wait(ends(link), max(0.0, hold - 1.0))
+                    r.held = not link.lost
+                    if not r.held:
+                        r.error, outcome = link.reason, "d"
+                    self.hci.disconnect(link)
+                else:
+                    r.error = link.reason if link is not None else status
+                    outcome = "x" if r.error == CONN_FAILED_TO_ESTABLISH else "t" if r.error == -1 else "?"
                 r.outcomes += outcome
-            time.sleep(0.2)
-        r.ms = (millis() - start) & 0xFFFFFFFF
-        with self.stats_lock:
-            self.probe_res = r
-        self.probe_waiting.clear()
+                time.sleep(0.2)
+        finally:
+            with self.stats_lock:
+                self.probe_res = r
+            self.probe_waiting.clear()
         logline(
             "mesh",
             f"probe {pid}: {p.addr} type {p.type}, interval {p.interval_min}-{p.interval_max}, timeout {p.timeout}: "
@@ -1831,7 +1986,7 @@ class _Engine:
                     continue
                 if self.hci.sock is None and not self.open_adapter():
                     self.set_phase(Phase.Backoff)
-                    self.pause_flag.wait(30)
+                    self.rest(30000)
                     continue
                 if self.probe_waiting.is_set():
                     self.run_probe()
@@ -1842,20 +1997,26 @@ class _Engine:
                     self.idle(1000)
                     continue
                 self.attempt()
-            except HciError as e:
-                self.hci_errors += 1
-                self.adapter_info.hci_errors = self.hci_errors
-                logerror("mesh", f"the adapter failed: {e}; reopening it")
+            except Exception as e:
+                # The adapter failed, or a fault here: either way the thread goes on, from a reset adapter.
                 self.ready_flag = self.settling_flag = False
                 self.link = None
                 self.hci.close()
+                if isinstance(e, HciError):
+                    self.hci_errors += 1
+                    self.adapter_info.hci_errors = self.hci_errors
+                    logerror("mesh", f"the adapter failed: {e}; reopening it")
+                else:
+                    logerror("mesh", f"radio fault: {describe(e)}; reopening the adapter")
                 self.set_phase(Phase.Backoff)
-                self.pause_flag.wait(2)
+                self.rest(2000)
 
     def attempt(self) -> None:
         self.reconnect_flag.clear()
         self.via_unit = NO_UNIT
         self.why = ""
+        self.kex_why = ""
+        self.failed_end = None
         with self.stats_lock:
             c = self.nodes.choose(self.adv, millis())
         listen = self.survey_flag.is_set()
@@ -1876,6 +2037,8 @@ class _Engine:
         self.never_linked = False
         self.lasting = False
         end = End.Failed
+        served = False
+        broken: Exception | None = None
         try:
             if rescan:
                 self.scan(listen or not self.scanned, active)
@@ -1889,16 +2052,29 @@ class _Engine:
                 if settled is not None:
                     end = settled
                 else:
+                    served = True
                     end = self.serve()
-                    self.ended(end)
-                    self.confirm.end_session(lambda s: self.entry_gone(s, True))
         except _Fail:
-            pass
+            if self.failed_end is not None:
+                end = self.failed_end
+        except Exception as e:
+            # The adapter failed (or a fault here): the session is torn down like any other, with
+            # the adapter closed first so nothing waits on it; run() reopens it.
+            broken = e
+            self.hci.close()
+            if served:
+                end = End.Dropped
+        if served:
+            self.ended(end, "the adapter failed" if broken is not None else "")
+            self.confirm.end_session(lambda s: self.entry_gone(s, True))
         since_auth = (millis() - self.back_at) & 0xFFFFFFFF
         link = self.link
         link_lost = link is not None and link.lost
         self.timed_out = link_lost and link is not None and link.reason == 0x08
         self.hang_up()
+        if broken is not None:
+            # Not the unit's doing or the form's: nothing is cooled, flipped or counted against them.
+            raise broken
         a = Attempt(
             reply_written=self.reply_written,
             end=end,
@@ -1915,7 +2091,7 @@ class _Engine:
         if not backoff or self.pause_flag.is_set():
             return
         self.set_phase(Phase.Backoff)
-        self.idle(BACKOFF_MS[min(self.failures_in_row, len(BACKOFF_MS) - 1)])
+        self.idle(BACKOFF_MS[min(self.failures_in_row - 1, len(BACKOFF_MS) - 1)])
 
     def stats_copy(self) -> Stats:
         with self.stats_lock:
@@ -1923,8 +2099,11 @@ class _Engine:
             s.confirm = dataclasses.replace(self.s.confirm) if self.s.confirm is not None else None
             s.last_request = dataclasses.replace(self.s.last_request)
         if self.ready_flag:
-            s.session_ms = (millis() - self.ready_since) & 0xFFFFFFFF
-            s.valid_rx_age_ms = (millis() - self.valid_at) & 0xFFFFFFFF
+            # The stamps before the clock: the radio thread writes them.
+            since, valid = self.ready_since, self.valid_at
+            now = millis()
+            s.session_ms = age_ms(now, since)
+            s.valid_rx_age_ms = age_ms(now, valid)
         return s
 
 
@@ -1951,44 +2130,52 @@ def started() -> bool:
 
 
 def submit(c: Command) -> tuple[bool, int]:
+    """(taken, ticket). A command not taken has a ticket too, already finished as refused."""
+    c.ticket = _next_ticket()
+    with _journal_lock:
+        _journal.received(c, c.at_ms)
     e = _e
     if e is None:
-        logerror("mesh", "no network loaded yet; command dropped")
-        return False, 0
-    c.ticket = e.next_ticket()
-    with e.journal_lock:
-        e.journal.received(c, c.at_ms)
-    e.cmd_queue.put(c)
-    return True, c.ticket
+        why = "no network loaded yet"
+    else:
+        try:
+            e.cmd_queue.put_nowait(c)
+            return True, c.ticket
+        except queue.Full:
+            why = f"{HANDOFF_COMMANDS} commands already wait for the radio thread"
+    with _journal_lock:
+        _journal.finish(c.ticket, Outcome.Refused, millis())
+    logerror("mesh", f"command {c.ticket} refused: {why}")
+    return False, c.ticket
 
 
 def command(ticket: int) -> JournalEntry | None:
-    e = _e
-    if e is None:
-        return None
-    with e.journal_lock:
-        found = e.journal.find(ticket)
+    with _journal_lock:
+        found = _journal.find(ticket)
         return dataclasses.replace(found) if found is not None else None
 
 
 def commands() -> list[JournalEntry]:
-    e = _e
-    if e is None:
-        return []
-    with e.journal_lock:
-        n = e.journal.count()
-        return [dataclasses.replace(e.journal.at(i)) for i in range(max(0, n - JOURNAL_ENTRIES), n)]
+    with _journal_lock:
+        n = _journal.count()
+        return [dataclasses.replace(_journal.at(i)) for i in range(max(0, n - JOURNAL_ENTRIES), n)]
 
 
-def reconnect() -> None:
-    if _e is not None:
-        _e.reconnect_flag.set()
+def reconnect() -> bool:
+    """False with no network loaded: there is no session to redial."""
+    if _e is None:
+        return False
+    _e.reconnect_flag.set()
+    return True
 
 
-def survey(active: bool = False) -> None:
-    if _e is not None:
-        _e.survey_active = active
-        _e.survey_flag.set()
+def survey(active: bool = False) -> bool:
+    """False with no network loaded: nothing would listen."""
+    if _e is None:
+        return False
+    _e.survey_active = active
+    _e.survey_flag.set()
+    return True
 
 
 def connect_via(unit: int) -> bool:
@@ -1996,9 +2183,10 @@ def connect_via(unit: int) -> bool:
     if e is None:
         return False
     with e.stats_lock:
+        # Under the lock, as the firmware: choose_target clears the flag under it when it dials the ask.
         ok = e.nodes.ask(e.adv, unit)
-    if ok:
-        e.reconnect_flag.set()
+        if ok:
+            e.reconnect_flag.set()
     return ok
 
 
@@ -2050,9 +2238,9 @@ def advertisers() -> list[Advertiser]:
     e = _e
     if e is None:
         return []
-    now = millis()
     out = []
     with e.stats_lock:
+        now = millis()  # inside the lock: every stamp read here was written before it
         for a in e.adv:
             if not a.used:
                 continue
@@ -2068,7 +2256,7 @@ def advertisers() -> list[Advertiser]:
                     e.nodes.candidate(a, now),
                     e.nodes.distrusted(a.unit),
                     e.nodes.cool_left_ms(a.unit, now),
-                    (now - a.seen) & 0xFFFFFFFF,
+                    age_ms(now, a.seen),
                     a.scan_responses,
                 )
             )
@@ -2117,16 +2305,18 @@ def advert_address(unit: int) -> tuple[str, int] | None:
     return None
 
 
-def probe(p: Probe) -> int | None:
+def probe(p: Probe) -> tuple[int, str]:
+    """(probe id, "") when taken; (0, why) when not."""
     e = _e
-    if e is None or e.probe_waiting.is_set():
-        return None
+    if e is None:
+        return 0, "no network loaded yet"
     with e.stats_lock:
+        if e.probe_waiting.is_set():
+            return 0, "a probe is already waiting"
         e.probe_ids += 1
         e.probe_res = ProbeResult(id=e.probe_ids, asked=p, address=p.addr)
-        pid = e.probe_ids
-    e.probe_waiting.set()
-    return pid
+        e.probe_waiting.set()
+        return e.probe_ids, ""
 
 
 def probe_result() -> ProbeResult:
@@ -2151,7 +2341,15 @@ def settling() -> bool:
 
 def heartbeat_age_ms() -> int:
     e = _e
-    return (millis() - e.heartbeat) & 0xFFFFFFFF if e is not None else 0
+    if e is None:
+        return 0
+    beat = e.heartbeat  # before the clock: the radio thread can stamp a newer one in between
+    return age_ms(millis(), beat)
+
+
+def alive() -> bool:
+    """The radio thread is running (always true before begin)."""
+    return _e is None or _e.thread.is_alive()
 
 
 def take_changed() -> int:

@@ -10,9 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      # First, so a failing lint or test cannot skip it.
-      - name: RULE 0 — no site-specific values in the tree
+        with:
+          fetch-depth: 0  # every commit message is scanned
+      # First, so a failing lint or test cannot skip them.
+      - name: RULE 0 — no site-specific values in the tree, and no binary file
         run: tools/check_secrets.sh
+      - name: RULE 0 — none in any commit message
+        run: tools/check_secrets.sh --messages HEAD
       # The page's script otherwise only ever runs in a browser.
       - name: Page script parses
         run: |
@@ -21,7 +25,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - run: pip install -e ".[dev]"
+      - run: pip install -c requirements.lock -e ".[dev]"
       - run: ruff check src tests tools
       - run: ruff format --check src tests tools
       - run: mypy

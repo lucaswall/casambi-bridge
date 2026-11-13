@@ -35,8 +35,14 @@ a value pushed once cannot be recalled. This rule outranks convenience.
 **Where site-specific values go instead:** `local/` (gitignored except its README) and `.env`
 (gitignored; `.env.example` carries placeholders). Test fixtures are synthetic: made-up keys,
 documentation-range addresses, invented names. `make check` catches the common shapes, plus each
-extended regex in the gitignored `local/secret_patterns`; it cannot tell a real key from a fixture,
-so read your own diff.
+extended regex in the gitignored `local/secret_patterns`, and refuses any binary file (a capture or
+a screenshot hides what no pattern sees); the commit-msg hook `make setup` installs, and CI, run the
+same patterns over commit messages. None of it can tell a real key from a fixture, so read your own
+diff.
+
+**Before the repository goes public:** every commit's author and committer carry the owner's own
+email address. Rewrite them to the GitHub noreply address while the history is small (a history
+rewrite and a force push: the owner's call), and set that address in this clone's git config.
 
 ---
 

@@ -49,8 +49,8 @@ pinned by `test_connect_policy`), first rule that applies:
 5. Nothing: the service scans and chooses again. A scan listens 2 s at least, then until a rule
    applies, 6 s at most. The first scan after start, and one Listen asks for, run the full 6 s.
 
-A failed attempt is redialled after 0, 1, 1, 2, 5, 10, then 15 s for each failure in a row, the
-first as the app does it; every third failure in a row scans before choosing.
+A failed attempt is redialled after 1, 1, 2, 5, 10, then 15 s for each failure in a row, the
+first about as soon as the app redials; every third failure in a row scans before choosing.
 
 A unit's own address is cooled down for 5 minutes after a failure it caused: no connection, no
 characteristic, no first read, a link drop during the handshake, a key exchange that failed once
@@ -98,7 +98,8 @@ authentication, a path with no library-generated vectors here.
 ## The session
 
 One GATT characteristic, `c9ffde48-ca5a-0001-ab83-8f519b482f77` in service `0xFE4D`, carries
-everything in both directions.
+everything in both directions. It is looked for in that service first and then, as the firmware
+did, across every handle; its notification descriptor across every page of the descriptor list.
 
 1. **Read it**, up to three times 0.5 s apart as casambi-bt does: a unit can answer ATT error
    `0x0E` right after connecting. `01 <version> <mtu> <unit:2 BE> <flags:2 BE> <nonce:16>`, and
@@ -126,11 +127,13 @@ everything in both directions.
    public answer: `03`, for key ids `02`, `03` and `19`). Denied fails the attempt as a refused
    key. The proof is SHA-256(network key ‖ our public key as sent, x then y little-endian ‖
    session key): only a gateway holding the network key can produce it. The app ends a session
-   whose proof does not match, and so does this service: a mismatch fails the attempt, and
+   whose proof does not match, and so does this service: an answer without a matching proof
+   fails the attempt (a short `05 03` included: the MAC alone proves nothing, so without the
+   proof any device that runs the key exchange would be taken for the network), and
    `link.auth.gateway_proof` shows the result. A real gateway's proof matched this formula from the
-   first sessions on. `06` is a unit-state packet in the app, not a refusal. Anything else is logged and
-   the session continues, as it would under casambi-bt, which reads none of it. The proof is
-   never logged or shown.
+   first sessions on, in all 34 bytes. `06` is a unit-state packet in the app, not a refusal: one
+   that comes first is kept, read as the session's first state report, and the answer is waited
+   for. Anything else fails the attempt. The proof is never logged or shown.
 6. **The state burst.** The units report their states (type 6, below) after the answer: the
    first within 0.8 s of it (2.1 s once, during Home Assistant's startup), in a burst whose gaps
    reach 375 ms, and not always every unit (casambi-bt-hass#33, #35, #41, #94). The session is ready, and held commands go out, once every unit
@@ -147,7 +150,9 @@ everything in both directions.
   Packet 1 is the authentication; operations count up from 2.
 - Incoming nonce: the packet's own 4 header bytes, then bytes 4–15 of the device nonce.
 
-Writes are tried three times, 0.5 s apart, as casambi-bt's `send()` does.
+A write the gateway answers with an ATT error is tried again, three times in all, 0.5 s apart, as
+casambi-bt's `send()` does. A write left unanswered for 10 s fails, and the session with it: a
+second request while the first can still be answered would pair answers with the wrong writes.
 
 ## Operations
 
@@ -259,7 +264,7 @@ source is restated, never copied; one without a licence gives facts only.
 |---|---|---|---|
 | **Node selection.** The network address first, as the official app dials it; after 3 failed attempts in a row through it, the strongest light's own advertisement for one attempt, by the rules under "The network", logged. The network id is read from the configured address's own short advertisement only | dials the network address only, and reads no network id from it | the official Android app 3.21.1, decompiled here: it dials the device that sent the short advertisement and redials it about 1 s after a failure; Casambi support article 12000103988; the rankjie fork authenticated through a unit's own address on a real network | Casambi documentation; Apache-2.0 |
 | **State-burst settle.** The session is ready once the units have reported after the authentication answer, 4 s at most (session step 6); held commands are judged at the answer, so the wait does not age them | ready at the answer | the state packets after authentication logged in casambi-bt-hass#33, #35, #41 and #94. Nothing sent changes | none, facts only |
-| **Authentication answer.** `05` with a role above 0 is accepted; role 0 (denied) fails the attempt as a refused key; the gateway's 32-byte proof is compared and a mismatch fails the attempt; anything else, `06` included, is logged and the session continues. Byte 1 is shown as the access role, and not checked against the key id | reads nothing past the MAC | the official Android app 3.21.1, decompiled here: the role names, the proof and `06` as unit state. lian/esp32-casambi, on hardware: `05` and `06`. Ten decrypted answers in casambi-bt-hass#33, #41, #53, #94, #146 and casambi-bt#9, all `05 03` and 32 bytes, for key ids `02`, `03` and `19` | MIT; none, facts only |
+| **Authentication answer.** `05` with a role above 0 and a matching 32-byte gateway proof is accepted; role 0 (denied) fails the attempt as a refused key; a missing or mismatched proof, or any other type, fails it; a `06` before the answer is read as unit state and the answer waited for. Byte 1 is shown as the access role, and not checked against the key id | reads nothing past the MAC | the official Android app 3.21.1, decompiled here: the role names, the proof and `06` as unit state. lian/esp32-casambi, on hardware: `05` and `06`. Ten decrypted answers in casambi-bt-hass#33, #41, #53, #94, #146 and casambi-bt#9, all `05 03` and 32 bytes, for key ids `02`, `03` and `19` | MIT; none, facts only |
 | **Read-only state bits.** A `SetState` sends the bits below the fixture's first writable control (an overheat flag) as 0; the tracked state keeps the unit's own value until it reports | casambi-bt-hass sends the state as last reported | the official Android app 3.21.1, decompiled here: it zeroes that prefix before every `SetState`, and clears overheat with a separate operation | none, facts only |
 | **Key exchange.** The official app's 67-byte reply `02 x y 0D 01` first; after any attempt that sent it and did not last 30 s, the other form, until a session in one form lasts and locks it for the run (session step 4) | 66 bytes, `02 x y 01` | the official Android 3.21.0 app, decompiled in the rankjie fork, and accepted by a real network there. Falls back to casambi-bt's form by itself, logged | Apache-2.0 |
 | **Origin.** 1..255 with the high byte 0, continuing across sessions | counts up from 1 in each session | the official app reads `origin >> 8` as the emitting unit (rankjie fork's notes); casambi-bt's Classic context wraps at 255. Defensive: the values are the ones casambi-bt sends in a session's first 255 commands | Apache-2.0 |

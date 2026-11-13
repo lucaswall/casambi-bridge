@@ -25,3 +25,11 @@ dist/
 .vscode/
 .idea/
 .DS_Store
+
+# Captures and dumps: radio traces, logs and network documents carry addresses and keys.
+*.pcap
+*.pcapng
+*.btsnoop
+*.cfa
+*.log
+network*.json

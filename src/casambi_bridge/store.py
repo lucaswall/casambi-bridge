@@ -42,10 +42,11 @@ class Store:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()
+                # Before the rename: a chown that fails leaves the old file, and False is then true.
+                if self.owner is not None and os.geteuid() == 0:
+                    os.fchown(f.fileno(), *self.owner)
                 os.fsync(f.fileno())
             os.replace(tmp, self.root / name)
-            if self.owner is not None and os.geteuid() == 0:
-                os.chown(self.root / name, *self.owner)
             return True
         except OSError as e:
             logerror("store", f"cannot write {name}: {e}")
@@ -84,21 +85,31 @@ class Store:
         self._write(RESTART, json.dumps({"cause": cause}).encode())
 
     def load_health(self, now: float) -> Record:
-        """The record of the last ready session; a new one starting now when there is none."""
+        """The record of the last ready session; a new one starting now when there is none. A run
+        that was stopped on purpose (a signal: a deploy, `make stop`, the host shutting down) does
+        not count the stop as down: the record resumes as it was when it stopped."""
         try:
             d = json.loads((self.root / HEALTH).read_text(encoding="utf-8"))
             ready_at = d.get("ready_at")
-            return Record(
-                since=float(d["since"]),
-                ready_at=float(ready_at) if ready_at is not None else None,
+            stopped_at = d.get("stopped_at")
+            gap = max(0.0, now - float(stopped_at)) if stopped_at is not None else 0.0
+            r = Record(
+                since=float(d["since"]) + gap,
+                ready_at=float(ready_at) + gap if ready_at is not None else None,
             )
+            if gap:
+                self.save_health(r)
+            return r
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             r = Record(since=now)
             self.save_health(r)
             return r
 
-    def save_health(self, r: Record) -> None:
-        self._write(HEALTH, json.dumps({"since": r.since, "ready_at": r.ready_at}).encode())
+    def save_health(self, r: Record, stopped_at: float | None = None) -> None:
+        d: dict[str, float | None] = {"since": r.since, "ready_at": r.ready_at}
+        if stopped_at is not None:
+            d["stopped_at"] = stopped_at
+        self._write(HEALTH, json.dumps(d).encode())
 
     def take_restart_cause(self) -> str:
         """Why the last run ended, once; "" when it did not say (a crash, a host reboot, a stop)."""

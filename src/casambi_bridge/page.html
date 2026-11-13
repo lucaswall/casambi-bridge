@@ -93,7 +93,7 @@ function ctlRow(rows,key,label,url,dims){
  rows.set(key,rec);
  return row;
 }
-const slide=(r,b)=>{if(r.range&&b!==undefined&&Date.now()>r.until)r.range.value=Math.max(1,b)};
+const slide=(r,b)=>{if(r.range&&b!=null&&Date.now()>r.until)r.range.value=Math.max(1,b)};
 let lightKey="";const lightRows=new Map();
 function lightRow(l){
  const label=l.name+(l.channel>=0?" · channel "+(l.channel+1):"");
@@ -159,7 +159,7 @@ const secs=ms=>(ms/1000).toFixed(1)+" s";
 const drops=k=>k.drops_timeout+" supervision timeout, "+k.drops_closed+" closed by the gateway, "+k.drops_desync+" desynchronised, "+k.drops_other+" other"+(k.last_reconnect_ms?" · last back in "+secs(k.last_reconnect_ms):"");
 const confirmed=c=>c.confirmed+" · last "+c.last_latency_ms+" ms · max "+c.max_latency_ms+" ms"+(c.unconfirmed?" · "+c.unconfirmed+" unconfirmed":"")+" · no-op "+c.noop_reported+" reported, "+c.noop_silent+" silent"+(c.confirm_dropped?" · "+c.confirm_dropped+" pushed out":"");
 const config=c=>!c?"-":c.bytes+" bytes"+(c.head!==null?" · type bytes "+hex(c.head>>8)+" "+hex(c.head&255):"");
-const auth=a=>!a?"-":(a.code===5?"authenticated (answer 05"+(a.role!==null?", role "+a.role+", inferred":"")+")":(a.code===null?"empty answer":"answer "+hex(a.code))+": unexpected, continuing")+(a.bytes!==34?" · "+a.bytes+" bytes":"");
+const auth=a=>!a?"-":(a.code===5?"answer 05"+(a.access?", access "+a.access:"")+(a.gateway_proof?", gateway proof "+a.gateway_proof:", no gateway proof"):(a.code===null?"empty answer":"answer "+hex(a.code))+": unexpected")+(a.bytes!==34?" · "+a.bytes+" bytes":"");
 async function status(){
  let why="unreachable";
  try{
@@ -167,7 +167,7 @@ async function status(){
   if(!r.ok){why=(await r.text()).trim()||why;throw 0}
   const s=await r.json(),k=s.link,n=s.network,d=s.device,g=s.heard.find(a=>a.network);
   rows($("link"),[["state",k.phase,k.ready?"ok":"warn"],["via",via(k),k.network_failures?"warn":""],["serving unit",k.gateway_unit<0?"-":(k.gateway_name||"unit")+" (unit "+k.gateway_unit+")"],
-   ["node info",node(k.node)],["authentication",auth(k.auth),k.auth&&(k.auth.code!==5||k.auth.bytes!==34)?"warn":""],["key exchange",kex(k)],
+   ["node info",node(k.node)],["authentication",auth(k.auth),k.auth&&(k.auth.code!==5||k.auth.bytes!==34||k.auth.gateway_proof!=="matched")?"warn":""],["key exchange",kex(k)],
    ["signal","link "+dbm(k.link_rssi)+" · settled "+dbm(k.settled_rssi)+" · advert when chosen "+dbm(k.via_advert_rssi)+" · network address "+dbm(k.gateway_rssi)+(g?", heard "+ago(g.age_s):"")],
    ["state burst",burst(k.burst,n.units)],
    ["session",k.ready?dur(k.session_s)+" · last valid packet "+ago(k.valid_rx_age_s):"-"],["longest silence",secs(k.longest_gap_ms)],["longest session",dur(k.longest_s)],

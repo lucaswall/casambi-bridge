@@ -4,8 +4,10 @@ Safe from any thread."""
 
 from __future__ import annotations
 
+import os
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 
 LOG_LINES = 512
@@ -112,6 +114,20 @@ def logline(tag: str, message: str) -> None:
 
 def logerror(tag: str, message: str) -> None:
     _emit(True, tag, message)
+
+
+def describe(e: BaseException) -> str:
+    """One line for the fault ring: the exception and where it was raised. The whole traceback goes
+    to the container's log."""
+    frames = traceback.extract_tb(e.__traceback__)
+    where = (
+        f" at {os.path.basename(frames[-1].filename)}:{frames[-1].lineno} in {frames[-1].name}"
+        if frames
+        else ""
+    )
+    with _lock:
+        traceback.print_exception(e)
+    return f"{type(e).__name__}: {e}{where}"
 
 
 def errors_logged() -> int:

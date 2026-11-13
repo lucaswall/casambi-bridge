@@ -117,7 +117,7 @@ class Radio:
             "radio": lambda: m.Radio(),
             "probe_result": lambda: m.ProbeResult(),
             "probe_defaults": lambda: m.Probe(),
-            "probe": lambda p: 3,
+            "probe": lambda p: (3, ""),
             "advert_address": lambda unit: ("00:00:5e:00:53:01", 0) if unit == -1 else None,
             "advertisers": lambda: [],
             "answerers": lambda: [],
@@ -130,8 +130,9 @@ class Radio:
             "submit": submit,
             "set_radio": lambda r: None,
             "connect_via": lambda unit: unit == -1,
-            "reconnect": lambda: None,
-            "survey": lambda active=False: None,
+            "reconnect": lambda: True,
+            "survey": lambda active=False: True,
+            "started": lambda: True,
         }
         for name, fn in stand_ins.items():
             monkeypatch.setattr(m, name, fn)
@@ -457,3 +458,76 @@ def test_a_handler_that_fails_answers_500_and_logs_it(
     assert status == 500 and reply["ok"] is False
     assert any("stand-in failure" in line for line in log_render_all(True))
     assert get(port, "/api/health")[0] == 200
+
+
+def test_an_overlong_number_is_a_400_not_a_fault(port: int) -> None:
+    from casambi_bridge import log
+
+    before = log.errors_logged()
+    status, reply = get(port, "/api/commands?ticket=" + "1" * 5000)
+    assert status == 400 and reply["ok"] is False
+    assert log.errors_logged() == before
+
+
+def test_head_answers_as_get_without_a_body(port: int) -> None:
+    status, headers, body = call(port, "HEAD", "/api/health")
+    assert status == 200 and body == b""
+    assert int(headers["content-length"]) > 0
+
+
+def test_an_unknown_ticket_s_404_carries_no_ticket(port: int) -> None:
+    status, reply = get(port, "/api/commands?ticket=99")
+    assert status == 404 and reply["ticket"] is None
+
+
+def test_a_malformed_body_length_still_gets_an_answer(port: int) -> None:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.putrequest("GET", "/api/health", skip_host=True)
+    conn.putheader("Host", f"localhost:{port}")
+    conn.putheader("Content-Length", "²")
+    conn.endheaders()
+    r = conn.getresponse()
+    assert r.status == 200
+    conn.close()
+
+
+def test_a_light_that_never_reported_has_no_state(port: int) -> None:
+    from casambi_bridge import web
+
+    assert web._network is not None
+    lamp = web._network.units[0]
+    lamp.reported = False
+    try:
+        status, s = get(port, "/api/status")
+        light = next(x for x in s["lights"] if x["id"] == lamp.device_id)
+        assert light["on"] is None and light["brightness"] is None
+        room = next(g for g in s["groups"] if g["id"] == 2)
+        assert room["on"] is None and room["lights_on"] is None
+    finally:
+        lamp.reported = True
+
+
+def test_actions_with_no_network_loaded_answer_503(port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    from casambi_bridge import mesh
+
+    monkeypatch.setattr(mesh, "reconnect", lambda: False)
+    monkeypatch.setattr(mesh, "survey", lambda active=False: False)
+    monkeypatch.setattr(mesh, "started", lambda: False)
+    monkeypatch.setattr(mesh, "probe", lambda p: (0, "no network loaded yet"))
+    for path in (
+        "/api/reconnect",
+        "/api/survey",
+        "/api/connect?via=network",
+        "/api/probe?address=00:00:5E:00:53:01",
+    ):
+        status, _headers, body = call(port, "POST", path)
+        assert status == 503, path
+        assert json.loads(body)["ok"] is False
+
+
+def test_a_second_probe_while_one_waits_is_409(port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    from casambi_bridge import mesh
+
+    monkeypatch.setattr(mesh, "probe", lambda p: (0, "a probe is already waiting"))
+    status, _headers, body = call(port, "POST", "/api/probe?address=00:00:5E:00:53:01")
+    assert status == 409

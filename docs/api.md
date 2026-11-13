@@ -20,15 +20,17 @@ its own machine-readable description:
 - **No authentication.** Anything on the local network can read and act. A browser `POST` from
   another origin gets a JSON 403.
 - **JSON everywhere** except `/`, `/log`, `/errors` and the plain-text 403. Light state and
-  measurements that do not exist yet are `null`, not `0`: a light that has not reported has no
-  brightness, and an unheard RSSI is `null`. A few fields use a sentinel instead:
+  measurements that do not exist yet are `null`, not `0`: a light that has not reported has `on`
+  and `brightness` `null`, a group none of whose lights has reported has `on` and `lights_on`
+  `null`, and an unheard RSSI is `null`. A few fields use a sentinel instead:
   `link.gateway_unit` is `-1` when unknown, `link.via_unit` is `-1` for the network address and `-2`
   for none, `heard[].unit` is `-1` for the network's own advertisement. Link figures (`session_s`,
   `mtu`, `interval_ms`, ...) read `0` while the link is down, and the latency counters `0` before
   the first confirmation.
-- **Each request on its own thread.** Poll every second or two, not in a tight loop. A client
-  silent for 30 s, mid-request or mid-reply, is dropped. A request that fails inside the service
-  answers 500 `{"ok": false, "error": ...}` and logs why under Errors.
+- **Each request on its own thread.** Poll every second or two, not in a tight loop. A request has
+  30 s in all, from its first byte to the end of the reply, and 32 are served at once: one more
+  gets a bare 503 and is closed. A request that fails inside the service answers 500
+  `{"ok": false, "error": ...}` and logs why under Errors. `HEAD` answers as `GET` without the body.
 - **What the replies carry is private.** Unit and scene names, addresses and the adapter's address
   come back in plain text. Never paste a reply into an issue, a commit or a tracked file without
   scrubbing it ([RULE 0](../CLAUDE.md)).
@@ -37,7 +39,7 @@ its own machine-readable description:
 
 | Endpoint | What it gives |
 |----------|---------------|
-| `GET /api/health` | `{ok, phase, ready, down_s, uptime_s, network, build}` for the host's health monitor. `down_s` is how long the service has gone without a ready session, counted across restarts (a crash loop keeps counting), 0 while ready. 200 while the server runs; with `?max_down_s=N` it answers 503 (and `ok: false`) once `down_s` is above N, so a monitor sees the session's absence, not only the process. `network` says a network is loaded, `phase` is `link.phase` |
+| `GET /api/health` | `{ok, phase, ready, down_s, uptime_s, network, build}` for the host's health monitor. `down_s` is how long the service has gone without a ready session, counted across restarts (a crash loop keeps counting), 0 while ready. A stop by signal (a deploy, `make stop`, the host shutting down) is not counted: the count resumes where it stood. After a crash or a kill it can overstate the outage by up to 60 s, the interval at which a ready session is recorded; keep thresholds above that. 200 while the server runs; with `?max_down_s=N` it answers 503 (and `ok: false`) once `down_s` is above N, so a monitor sees the session's absence, not only the process. `network` says a network is loaded, `phase` is `link.phase` |
 | `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `answerers[]` (other devices that answered an active survey), `network`, `lights[]`, `groups[]`, `scenes[]`, `device` (the service) |
 | `GET /api/units` | `{units: [...]}`: every unit, light or not, with raw state bytes, flags, priority (`priority_name`), condition (`con`, `condition`, `problem`), active scene (`sid`), battery, overheat, report age |
 | `GET /api/network` | The network's structure: units with their fixture, kind, channels and control layout; groups with their members; scenes. Never its keys or its id |
@@ -48,10 +50,11 @@ its own machine-readable description:
 
 `link.phase` is one of `idle`, `scanning`, `connecting`, `handshake`, `reading the state burst`,
 `ready`, `waiting to retry`, `paused`. Commands go out only in `ready` (`link.ready`).
-`link.auth` is the last authentication answer: its first byte (`code`), length, the access `role`
-granted and its name (`access`: `denied`, `user`, `manager`, `admin`), and `gateway_proof`:
-`matched` or `mismatched` against the network key (`docs/protocol.md`), `null` when the answer
-carried none.
+`link.auth` is the last authentication answer, kept after the attempt ends until the next answer
+is due: its first byte (`code`), length, the access `role` granted and its name (`access`:
+`denied`, `user`, `manager`, `admin`), and `gateway_proof`: `matched` or `mismatched` against the
+network key (`docs/protocol.md`), `null` when the answer carried none. Only a matched proof leads
+to a session.
 
 `device` describes the service: `build`, `started` (UTC), `uptime_s`, `pid`, `rss_kb` (resident
 memory), `python`, `restart_cause` (below), `boot_id`, `p256_self_test`, `address_ok`,
@@ -96,7 +99,8 @@ pass `boot=`: without it, a restart that logged more lines than your `since` goe
 
 **`restart_cause`** names a restart the service did on purpose: `asked for over the web API`,
 `the first network was fetched`, `the network changed in the cloud`, `the stored network was
-refreshed for this version` or `the radio thread stalled`. It is `null` after anything else: the
+refreshed for this version`, `the radio thread stalled` or `the radio thread died`. It is `null`
+after anything else: the
 container or the host restarted, or the process crashed (`docker inspect` and the container's log
 say which).
 
@@ -125,8 +129,9 @@ with 200 `sent` while the link is up, or 202 `held` (the link is down) or `settl
 and the units' first reports are being read, 4 s at most). The other actions reply 202 with
 `"ticket": null` (`POST /api/radio`: 200). A refusal is `{"ok": false, "ticket": null, "error":
 "..."}` with 400 (bad parameter), 403 (another origin), 404 (no such light, group, scene or
-ticket), 409 (a probe is already waiting) or 503 (not taken: the queue was full, or the radio
-thread never started). A 503 carries the refused command's ticket.
+ticket), 409 (a probe is already waiting) or 503 (no network is loaded yet, so the radio has not
+started; or, for a command, 64 commands already wait for the radio thread). A light, group or
+scene command's 503 carries its ticket, which reads `refused`.
 
 ### Does a unit hear the adapter?
 
@@ -153,15 +158,16 @@ To queue one before the next attempt: `POST /api/radio?sessions=0`, then
 runs at once while the link is down, after the session otherwise. Every parameter is optional and
 in Bluetooth's own units; one left out is the service's own: `interval_min` and `interval_max`
 (1.25 ms), `latency`, `timeout` (10 ms), `scan_interval` and `scan_window` (0.625 ms).
-`link.probe` in `/api/status` carries the result: `error` (hex: the HCI status when it did not
-connect, else the disconnect reason if it dropped), `ms`, and the interval, latency and timeout the
-link settled on; the log says it in a line. A probe that links where the session's dial does not
+`link.probe` in `/api/status` carries the result: `error` (hex: the controller's HCI status when it
+did not connect, else the disconnect reason if it dropped), `ms` (the last dial's time to a link, or
+to giving up), and the interval, latency and timeout the link settled on; the log says it in a line. A probe that links where the session's dial does not
 points at the parameters; one that fails the same way points elsewhere. One waits at a time: a
 second answers 409.
 
 `repeat=N` (1-50) dials N times in a row and counts the links: `link.probe` carries `tries`,
-`links` and `outcomes`, a letter a dial (`L` linked, `x` never established, `t` timed out, `?`
-other).
+`links` and `outcomes`, a letter a dial (`L` linked and held, `d` linked then dropped during the
+hold, `x` never established, `t` timed out, `?` other). Long runs are fine: the probe keeps the
+service's stall watchdog fed, and a stop ends it between dials.
 
 ### Test settings
 
@@ -197,11 +203,11 @@ echo "$r" | jq '{outcome, latency_ms, tracked, reached, error}'
 | `sent` | yes | Written with nothing to check it against: a scene, or units offline by their last report |
 | `superseded` | yes | Replaced before it was written by a newer command for the same light, or by a group or All command covering it |
 | `replaced` | yes | Written, then a newer command took over the units it was still waiting for; `reached` counts the ones that had shown it |
-| `expired` | yes | Held for 15 s without the link coming back (judged within a few seconds of that) |
+| `expired` | yes | Held for 15 s without the link coming back (judged within a few seconds of that, the adapter missing included) |
 | `overflow` | yes | Pushed out of a full queue, or, for a single light, out of the full confirmation table |
 | `session_ended` | yes | Written, but the session ended before the reports |
 | `invalid` | yes | Named nothing this network has |
-| `refused` | yes | Never taken: the queue was full, or the radio thread never started |
+| `refused` | yes | Never taken: no network is loaded yet, or 64 commands already wait for the radio thread |
 
 Only `confirmed` and `already` mean the light was seen in that state. `children` also counts the
 on/off-only lights a group switches off one by one, whatever the group's outcome. Home

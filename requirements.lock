@@ -1,0 +1,6 @@
+# What the image runs, pinned, so a deploy never changes a dependency by itself. `make setup` and CI
+# install the same versions. To update: change a pin, `make setup verify`, commit, deploy.
+cffi==2.1.1
+cryptography==50.0.2
+paho-mqtt==2.2.0
+pycparser==3.12

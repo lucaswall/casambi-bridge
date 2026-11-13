@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# RULE 0 for the commit message itself: `make setup` points git's hooks here.
+exec "$(git rev-parse --show-toplevel)/tools/check_secrets.sh" --message-file "$1"

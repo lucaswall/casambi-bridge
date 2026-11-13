@@ -43,24 +43,24 @@ def from_env(env: dict[str, str] | None = None) -> Config:
     if not password:
         raise ValueError("CASAMBI_PASSWORD is empty")
 
-    def number(name: str, default: int) -> int:
+    def number(name: str, default: int, lo: int, hi: int) -> int:
         raw = e.get(name, "").strip()
         if not raw:
             return default
-        if not raw.isdigit():
-            raise ValueError(f"{name} must be a number")
+        if not raw.isascii() or not raw.isdigit() or not lo <= int(raw) <= hi:
+            raise ValueError(f"{name} must be a number from {lo} to {hi}")
         return int(raw)
 
     extra = tuple(h.strip().lower() for h in e.get("HTTP_EXTRA_HOSTS", "").split(",") if h.strip())
     return Config(
         casambi_address=address.lower(),
         casambi_password=password,
-        hci_dev=number("HCI_DEV", 0),
-        http_port=number("HTTP_PORT", 8097),
+        hci_dev=number("HCI_DEV", 0, 0, 0xFFFF),
+        http_port=number("HTTP_PORT", 8097, 1, 65535),
         http_bind=e.get("HTTP_BIND", "0.0.0.0").strip() or "0.0.0.0",
         http_extra_hosts=extra,
         mqtt_host=e.get("MQTT_HOST", "").strip(),
-        mqtt_port=number("MQTT_PORT", 1883),
+        mqtt_port=number("MQTT_PORT", 1883, 1, 65535),
         mqtt_user=e.get("MQTT_USER", ""),
         mqtt_password=e.get("MQTT_PASSWORD", ""),
         state_dir=Path(e.get("STATE_DIR", "/state")),

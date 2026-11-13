@@ -5,6 +5,7 @@ and is handed to the store only."""
 from __future__ import annotations
 
 import enum
+import http.client
 import json
 import time
 import urllib.error
@@ -12,6 +13,7 @@ import urllib.request
 from typing import Any
 
 from . import network_doc
+from .casambi_model import NETWORK_ID_LEN
 from .log import logerror, logline
 
 API = "https://api.casambi.com"
@@ -65,7 +67,8 @@ def fetch(
         if code != 200:
             why = "the cloud knows no network at this address" if code == 404 else "network lookup failed"
             return Result.Failed, None, f"{why} (HTTP {code})"
-        nid = str((ans or {}).get("id") or "")
+        # Cut as load_network cuts the stored one, or the two never compare equal.
+        nid = network_doc.copy(NETWORK_ID_LEN, str(_field(ans, "id")))
         if not nid:
             return Result.Failed, None, "network lookup answered without an id"
         # The address now names another network: its revision can match the one held.
@@ -83,7 +86,7 @@ def fetch(
         if code != 200:
             why = "the cloud refused the network password" if code in (401, 403) else "login failed"
             return Result.Failed, None, f"{why} (HTTP {code})"
-        session = str((ans or {}).get("session") or "")
+        session = str(_field(ans, "session"))
 
         body = {"formatVersion": 1, "deviceName": DEVICE_NAME, "revision": revision}
         code, ans = _call("PUT", f"{API}/network/{nid}/", body, session, deadline)
@@ -123,5 +126,10 @@ def fetch(
             return Result.Failed, None, f"the downloaded network is unusable: {bad}"
         doc["network"]["id"] = nid
         return Result.Updated, doc, ""
-    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
-        return Result.Failed, None, f"cloud unreachable: {e}"
+    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as e:
+        return Result.Failed, None, f"cloud unreachable: {type(e).__name__}: {e}"
+
+
+def _field(ans: Any, name: str) -> Any:
+    """A field of a JSON object answer; "" when the answer is not an object or lacks it."""
+    return (ans.get(name) or "") if isinstance(ans, dict) else ""

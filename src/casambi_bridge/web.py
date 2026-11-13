@@ -79,6 +79,9 @@ from .openapi import OPENAPI_JSON
 
 Json = dict[str, Any]
 _U32 = 0xFFFFFFFF
+MAX_CLIENTS = 32  # connections served at once; one more is answered 503 and closed
+REQUEST_DEADLINE_S = 30  # a whole request and its reply
+_NO_NETWORK = "no network loaded yet: the radio has not started"
 
 
 @dataclass
@@ -160,8 +163,10 @@ _COMMAND_KINDS = {
     Command.Kind.All: "all",
 }
 _SOURCES = {Command.Source.Web: "web", Command.Source.Mqtt: "mqtt", Command.Source.Fallback: "fallback"}
-# strtol's grammar, which the firmware parsed with: no underscores, no trailing space, ASCII digits.
-_INTEGER = re.compile(r"[ \t\n\v\f\r]*[+-]?[0-9]+")
+# strtol's grammar, which the firmware parsed with: no underscores, no trailing space, ASCII digits;
+# and no more digits than any limit needs, so int() never meets its 4300-digit guard.
+_INTEGER = re.compile(r"[ \t\n\v\f\r]{0,16}[+-]?[0-9]{1,18}")
+_LENGTH = re.compile(r"[0-9]{1,5}")
 _ADDRESS = re.compile(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}")
 _BAD_ADDRESS = (
     "address as six hex bytes with colons, most significant first, and type public or random, please"
@@ -233,7 +238,10 @@ def _arg_int(req: _Request, name: str, lo: int, hi: int) -> int | None:
     v = req.args.get(name)
     if v is None or not _INTEGER.fullmatch(v):
         return None
-    n = int(v)
+    try:
+        n = int(v)
+    except ValueError:
+        return None
     return n if lo <= n <= hi else None
 
 
@@ -438,6 +446,12 @@ def _lights() -> list[Json]:
             out.append(light)
             if t is None or kind == LightKind.None_:
                 continue
+            if not u.reported:
+                # Never reported: no state to show, and a 0 would read as one (docs/api.md).
+                light["on"] = None
+                if ch >= 0 or kind == LightKind.Dimmer:
+                    light["brightness"] = None
+                continue
             if ch >= 0:
                 c = nth_control(t, ControlType.Dimmer, ch)
                 assert c is not None
@@ -468,11 +482,11 @@ def _groups() -> list[Json]:
         )
         o.update(
             lights=gl.lights,
-            lights_on=gl.on,
+            lights_on=_or_null(gl.reported > 0, gl.on),
             dims=gl.dims,
             reported=gl.reported,
             online=gl.online,
-            on=gl.on > 0,
+            on=_or_null(gl.reported > 0, gl.on > 0),
         )
         if gl.dims and gl.on:
             o["brightness"] = gl.brightness
@@ -837,7 +851,6 @@ def send_commands(req: _Request) -> _Reply:
                 False,
                 None,
                 f"no such ticket: never issued, or one of the oldest past the last {JOURNAL_ENTRIES}",
-                ticket,
             )
         return _json(_command_json(e, _millis()))
     now = _millis()
@@ -1026,8 +1039,9 @@ def scene(req: _Request) -> _Reply:
 def reconnect(req: _Request) -> _Reply:
     if refused := _same_origin(req):
         return refused
+    if not mesh.reconnect():
+        return reply_json(503, False, None, _NO_NETWORK)
     logline("web", "reconnect asked for")
-    mesh.reconnect()
     return reply_json(202, True, "reconnecting", "reconnecting")
 
 
@@ -1038,6 +1052,8 @@ def connect_through(req: _Request) -> _Reply:
     if unit is None:
         return reply_json(400, False, None, "via 0-255 or network, please")
     what = f"unit {unit}" if unit >= 0 else "the network address"
+    if not mesh.started():
+        return reply_json(503, False, None, _NO_NETWORK)
     if not mesh.connect_via(unit):
         why = "is not heard as a node of this network" if unit >= 0 else "has not been heard"
         return reply_json(404, False, None, f"{what} {why}")
@@ -1051,7 +1067,8 @@ def survey(req: _Request) -> _Reply:
     active = req.args.get("active", "")
     if active not in ("", "0", "1"):
         return reply_json(400, False, None, "active must be 0 or 1")
-    mesh.survey(active == "1")
+    if not mesh.survey(active == "1"):
+        return reply_json(503, False, None, _NO_NETWORK)
     message = "listening beside the session" if mesh.ready() else "listening on the next attempt"
     return reply_json(202, True, "listening", message)
 
@@ -1094,9 +1111,9 @@ def probe_link(req: _Request) -> _Reply:
         or 4 * p.timeout <= (1 + p.latency) * p.interval_max
     ):
         return reply_json(400, False, None, _BAD_TIMING)
-    pid = mesh.probe(p)
-    if pid is None:
-        return reply_json(409, False, None, "a probe is already waiting")
+    pid, why = mesh.probe(p)
+    if not pid:
+        return reply_json(409 if mesh.started() else 503, False, None, why)
     logline("web", f"probe {pid} asked for")
     return reply_json(202, True, "probing", f"probe {pid}: read link.probe in /api/status")
 
@@ -1172,7 +1189,8 @@ def _respond(req: _Request) -> _Reply:
     if not _host_is_ours(req.host):
         _note_refusal("a request", req.host)
         return _text(403, f"open http://{_hostname}:{_port}/ or this host's IP address\n")
-    fn = _routes.get((req.method, req.path))
+    # HEAD is GET without the body, which _Handler leaves out.
+    fn = _routes.get(("GET" if req.method == "HEAD" else req.method, req.path))
     if fn is None:
         return reply_json(404, False, None, "not found; GET /api lists the endpoints")
     try:
@@ -1185,23 +1203,30 @@ def _respond(req: _Request) -> _Reply:
 class _Handler(http.server.BaseHTTPRequestHandler):
     server_version = "casambi-bridge"
     sys_version = ""
-    timeout = 30  # a client silent this long, mid-request or mid-reply, is dropped: no thread waits on it
+    timeout = 30  # a client silent this long is dropped; _Server bounds the whole exchange as well
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
     def _handle(self) -> None:
-        url = urlsplit(self.path)
-        args: dict[str, str] = {}
-        for k, v in parse_qsl(url.query, keep_blank_values=True):
-            args.setdefault(k, v)
-        # Parameters go in the query string; a body is read and dropped so the reply is not reset.
-        length = self.headers.get("Content-Length", "")
-        if length.isdigit() and int(length) <= 65536:
-            self.rfile.read(int(length))
-        reply = _respond(
-            _Request(self.command, url.path, args, self.headers.get("Host"), self.headers.get("Origin"))
-        )
+        try:
+            url = urlsplit(self.path)
+            args: dict[str, str] = {}
+            for k, v in parse_qsl(url.query, keep_blank_values=True):
+                args.setdefault(k, v)
+        except ValueError:
+            reply = reply_json(400, False, None, "malformed request target")
+        else:
+            # Parameters go in the query string; a body is read and dropped so the reply is not reset.
+            length = self.headers.get("Content-Length", "")
+            try:
+                if _LENGTH.fullmatch(length) and int(length) <= 65536:
+                    self.rfile.read(int(length))
+            except OSError:
+                return
+            reply = _respond(
+                _Request(self.command, url.path, args, self.headers.get("Host"), self.headers.get("Origin"))
+            )
         try:
             self.send_response(reply.code)
             self.send_header("Content-Type", reply.type)
@@ -1220,12 +1245,56 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 class _Server(http.server.ThreadingHTTPServer):
+    """A thread per connection, at most MAX_CLIENTS at once, each with REQUEST_DEADLINE_S for the
+    whole exchange: a client trickling bytes holds a thread no longer than a silent one, and enough
+    of them cannot grow the process into the container's memory limit and take the radio with it."""
+
     daemon_threads = True
 
     def __init__(self, address: tuple[str, int]) -> None:
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
+        self._slots = threading.BoundedSemaphore(MAX_CLIENTS)
+        self._deadlines: dict[Any, float] = {}
+        self._deadlines_lock = threading.Lock()
         super().__init__(address, _Handler)
+        threading.Thread(target=self._reap, name="web-deadlines", daemon=True).start()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            with contextlib.suppress(OSError):
+                request.settimeout(1)
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            self.shutdown_request(request)
+            return
+        with self._deadlines_lock:
+            self._deadlines[request] = time.monotonic() + REQUEST_DEADLINE_S
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._release(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release(request)
+
+    def _release(self, request: Any) -> None:
+        with self._deadlines_lock:
+            if self._deadlines.pop(request, None) is not None:
+                self._slots.release()
+
+    def _reap(self) -> None:
+        while True:
+            time.sleep(1)
+            now = time.monotonic()
+            with self._deadlines_lock:
+                late = [r for r, at in self._deadlines.items() if at < now]
+            for r in late:
+                with contextlib.suppress(OSError):
+                    r.shutdown(socket.SHUT_RDWR)
 
     def server_bind(self) -> None:
         # HTTPServer's own looks the bound address up in DNS, which a host without one waits on.
