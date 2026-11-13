@@ -117,6 +117,8 @@ from .invocation import (
     parse_invocations,
 )
 from .log import describe, logerror, logline, uptime_ms
+from .switch_events import Event as SwitchEvent
+from .switch_events import Tracker as SwitchTracker
 from .timing import elapsed
 
 
@@ -465,6 +467,43 @@ def age_ms(now: int, then: int) -> int:
 _journal_lock = threading.Lock()
 _journal = CommandJournal()
 _tickets = 0
+
+
+# Switch and input events (switch_events.py): fed by the radio thread, after the copy filter the
+# main session and the standby share; read by the web and MQTT.
+SWITCH_RECENT = 16
+_switch_tracker = SwitchTracker()
+_switch_lock = threading.Lock()
+_switch_recent: deque[SwitchEvent] = deque(maxlen=SWITCH_RECENT)
+_switch_listener: Callable[[SwitchEvent], None] | None = None
+
+
+def _note_switch(f: Frame, at: int) -> None:
+    ev = _switch_tracker.feed(f, at)
+    if ev is None:
+        return
+    with _switch_lock:
+        _switch_recent.append(ev)
+    held = f", held {ev.held_ms} ms" if ev.held_ms >= 0 else ""
+    logline("mesh", f"unit {ev.unit} {ev.kind} {ev.index + 1}: {ev.type}{held}")
+    listener = _switch_listener
+    if listener is not None:
+        try:
+            listener(ev)
+        except Exception as e:  # a listener's fault never stops the radio
+            logerror("mesh", f"switch event listener failed: {describe(e)}")
+
+
+def set_switch_listener(fn: Callable[[SwitchEvent], None] | None) -> None:
+    """Called on the radio thread for each event: it must not block."""
+    global _switch_listener
+    _switch_listener = fn
+
+
+def switch_events() -> list[SwitchEvent]:
+    """The last SWITCH_RECENT events, oldest first."""
+    with _switch_lock:
+        return [dataclasses.replace(e) for e in _switch_recent]
 
 
 def _next_ticket() -> int:
@@ -1568,7 +1607,9 @@ class _Engine:
             counts[0] += 1
             if self.copies.copy(f, at):
                 counts[1] += 1
-            elif self.frame_lines < FRAME_LINES:
+                return
+            _note_switch(f, at)
+            if self.frame_lines < FRAME_LINES:
                 if not self.frame_lines:
                     self.frame_window_at = millis()
                 self.frame_lines += 1
@@ -2027,6 +2068,7 @@ class _Engine:
             self.s.last_reconnect_ms = 0
             self.s.link_rssi = self.s.settled_rssi = rssi
             self.s.via_reason = "the standby took over"
+            self.s.via_unit = via.unit  # its own stats never chose a target
             self.s.via_address = format_address(via.addr)
             self.nodes.dial(Choice(any=True, why=Why.Asked, via=via))
             unit = self.s.gateway_unit

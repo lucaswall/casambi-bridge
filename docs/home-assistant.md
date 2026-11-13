@@ -109,6 +109,16 @@ Casambi Bridge's Mesh link and sensors, under
 `homeassistant/<light|scene|sensor|binary_sensor>/<unique id>/config`. Home Assistant creates the
 entities straight away, and the retained configs keep them, unavailable, after the service stops.
 
+**Switches and inputs.** Each button of a Casambi wall switch or remote, and each wired input of a
+unit, becomes an event entity on its unit's device the first time it is pressed (`Button 1`,
+`Input 2`): Home Assistant subscribes to it then, so it sees the presses after that one. Its
+`event_type` is `press` when the button goes down, then `short_release` or `long_release` (held 500
+ms or more; `held_ms` says how long), or `release` when the press was not heard; an input's is
+`input`, with its bytes in `payload`. Under `casambi/unit/<id>/button/<n>` (or `input/<n>`), not
+retained. A Casambi button can then drive anything Home Assistant drives; the switch still does
+what the Casambi app set it to do on the lights. The bridge announces again the ones it has heard
+this run; an entity whose unit leaves the network is removed.
+
 The broker is set in `.env` (see `.env.example`): `MQTT_HOST`, `MQTT_PORT` (1883 by default),
 `MQTT_USER` and `MQTT_PASSWORD`. A refused or unreachable broker is retried after 5 s, then ever less
 often up to once a minute; `/api/status` says why the last attempt failed.

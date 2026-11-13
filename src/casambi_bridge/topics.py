@@ -96,6 +96,16 @@ def unit_sensor_uid(uuid: str, key: str) -> str:
     return f"{unit_uid(uuid, -1)}_{key}"
 
 
+def unit_event_topic(device_id: int, kind: str, index: int) -> str:
+    """A switch's button or a unit's input, numbered from 1: "casambi/unit/33/button/1"."""
+    return f"casambi/unit/{device_id}/{kind}/{index + 1}"
+
+
+def unit_event_uid(uuid: str, kind: str, index: int) -> str:
+    """An event entity on the unit's own device: "casambi_<uuid>_button1"."""
+    return unit_sensor_uid(uuid, f"{kind}{index + 1}")
+
+
 def scene_uid(scene_id: int) -> str:
     return f"casambi_scene_{scene_id}"
 

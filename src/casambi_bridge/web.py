@@ -608,6 +608,7 @@ def _status() -> Json:
         "scenes": scenes,
         # Within the last hour, as the host's monitor reads them; null before the units were read.
         "faults": (_faults(3600, fixture_health.KINDS) or {}).get("faults"),
+        "switch_events": _switch_events(names),
         "device": _device(),
     }
 
@@ -842,6 +843,24 @@ def send_health(req: _Request) -> _Reply:
     }
     # 503 only when the caller set a threshold and the session has been down longer.
     return _json(body) if ok else _json(body, 503)
+
+
+def _switch_events(names: dict[int, str]) -> list[Json]:
+    """The last presses of the network's switches and its units' inputs, newest first."""
+    now = _millis()
+    return [
+        {
+            "unit": e.unit,
+            "name": names.get(e.unit),
+            "kind": e.kind,
+            "number": e.index + 1,
+            "type": e.type,
+            "held_ms": _or_null(e.held_ms >= 0, e.held_ms),
+            "payload": e.payload if e.kind == "input" else None,
+            "s_ago": ((now - e.at) & _U32) // 1000,
+        }
+        for e in reversed(mesh.switch_events())
+    ]
 
 
 def _fault_json(f: fixture_health.Fault, now_ms: int) -> Json:

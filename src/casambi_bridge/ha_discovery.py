@@ -33,6 +33,8 @@ from .casambi_model import (
     unit_is_on,
 )
 from .command_queue import PENDING_MAX_AGE_MS
+from .switch_events import BUTTON_EVENTS, INPUT_EVENTS
+from .switch_events import Event as SwitchEvent
 from .timing import elapsed
 
 
@@ -149,6 +151,44 @@ def group_config(n: Network, group: int, b: Bridge) -> str:
     availability(doc, state)
     doc["device"] = bridge_device(b)
     origin(doc, b)
+    return finish(doc)
+
+
+def event_config(u: Unit, t: FixtureType | None, kind: str, index: int, b: Bridge) -> str:
+    """A switch's button or a unit's input as an event entity on the unit's own device: Home
+    Assistant fires event_type press, short_release, long_release or release (input for an input),
+    with held_ms and, for an input, its payload. Only the bridge's availability: a battery switch
+    reads offline between presses."""
+    button = kind == "button"
+    doc: dict[str, Any] = {
+        "name": f"{'Button' if button else 'Input'} {index + 1}",
+        "unique_id": topics.unit_event_uid(u.uuid, kind, index),
+        "state_topic": topics.unit_event_topic(u.device_id, kind, index),
+        "event_types": list(BUTTON_EVENTS if button else INPUT_EVENTS),
+    }
+    if button:
+        doc["device_class"] = "button"
+    doc["availability"] = [{"topic": topics.AVAILABILITY}]
+    doc["device"] = (
+        unit_device(u, t)
+        if t is not None
+        else {
+            "identifiers": [topics.unit_uid(u.uuid, -1)],
+            "name": u.name,
+            "manufacturer": "Casambi",
+            "via_device": topics.BRIDGE_ID,
+        }
+    )
+    origin(doc, b)
+    return finish(doc)
+
+
+def event_payload(ev: SwitchEvent) -> str:
+    doc: dict[str, Any] = {"event_type": ev.type}
+    if ev.held_ms >= 0:
+        doc["held_ms"] = ev.held_ms
+    if ev.kind == "input":
+        doc["payload"] = ev.payload
     return finish(doc)
 
 

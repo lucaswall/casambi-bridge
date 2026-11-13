@@ -70,6 +70,8 @@ class _Session:
     last_drops: int = 0
     published: bool = False
     last_publish: int = 0
+    # Buttons and inputs heard this run, (unit id, kind, index): their event entities are announced.
+    events: dict[tuple[int, str, int], bool] = field(default_factory=dict)
 
 
 _s = _Session()
@@ -237,10 +239,45 @@ def _publish_discovery() -> None:
             assert t is not None
             topic = topics.discovery_topic(ha.reading_component(which), ha.reading_uid(u.uuid, which))
             docs.append((topic, ha.reading_config(u, t, which, b)))
+    docs += _event_docs(list(_s.events))
     for topic, payload in docs:
         if not _connected():
             return
         _publish(topic, payload, True)
+
+
+def _event_docs(keys: list[tuple[int, str, int]]) -> list[tuple[str, str]]:
+    """Discovery for the switches' buttons and the inputs heard so far: (unit id, kind, index)."""
+    n, out = _s.network, []
+    with mesh.model_lock:
+        for unit, kind, index in keys:
+            i = n.unit_index(unit)
+            if i < 0:
+                continue
+            u = n.units[i]
+            out.append(
+                (
+                    topics.discovery_topic("event", topics.unit_event_uid(u.uuid, kind, index)),
+                    ha.event_config(u, n.type_of(u), kind, index, _s.bridge),
+                )
+            )
+    return out
+
+
+def _on_switch(ev: Any) -> None:
+    """On the radio thread: a button or an input of a unit of this network. The first event of each
+    announces its entity; Home Assistant subscribes to it then, so it sees the events after that."""
+    if not _connected():
+        return
+    key = (ev.unit, ev.kind, ev.index)
+    if key not in _s.events:
+        docs = _event_docs([key])
+        if not docs:
+            return
+        _s.events[key] = True
+        for topic, payload in docs:
+            _publish(topic, payload, True)
+    _publish(topics.unit_event_topic(ev.unit, ev.kind, ev.index), ha.event_payload(ev), False)
 
 
 def _publish_link() -> bool:
@@ -374,6 +411,7 @@ def begin(cfg: Config, network: Network) -> None:
     client.on_disconnect = _on_disconnect
     client.on_message = _on_message
     _s.client = client
+    mesh.set_switch_listener(_on_switch)
     _s.thread = threading.Thread(target=_run, args=(client,), name="mqtt", daemon=True)
     _s.thread.start()
 
@@ -433,6 +471,11 @@ def retract(fresh: Network) -> None:
         return
     with mesh.model_lock:
         gone = list(ha.each_gone(_s.network, fresh))
+        kept = {u.uuid for u in fresh.units}
+        for unit, kind, index in list(_s.events):
+            i = _s.network.unit_index(unit)
+            if i >= 0 and _s.network.units[i].uuid not in kept:
+                gone.append(("event", topics.unit_event_uid(_s.network.units[i].uuid, kind, index), None))
     for component, uid, state in gone:
         _publish(topics.discovery_topic(component, uid), "", True)
         if state:

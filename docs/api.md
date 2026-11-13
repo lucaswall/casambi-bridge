@@ -40,7 +40,7 @@ its own machine-readable description:
 | Endpoint | What it gives |
 |----------|---------------|
 | `GET /api/health` | `{ok, phase, ready, down_s, uptime_s, network, build}` for the host's health monitor. `down_s` is how long the service has gone without a ready session, counted across restarts (a crash loop keeps counting), 0 while ready. A stop by signal (a deploy, `make stop`, the host shutting down) is not counted: the count resumes where it stood. After a crash or a kill it can overstate the outage by up to 60 s, the interval at which a ready session is recorded; keep thresholds above that. 200 while the server runs; with `?max_down_s=N` it answers 503 (and `ok: false`) once `down_s` is above N, so a monitor sees the session's absence, not only the process. `network` says a network is loaded, `phase` is `link.phase` |
-| `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `answerers[]` (other devices that answered an active survey), `network`, `lights[]`, `groups[]`, `scenes[]`, `faults[]` (fixture faults of the last hour), `device` (the service) |
+| `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `answerers[]` (other devices that answered an active survey), `network`, `lights[]`, `groups[]`, `scenes[]`, `faults[]` (fixture faults of the last hour), `switch_events[]` (below), `device` (the service) |
 | `GET /api/units` | `{units: [...]}`: every unit, light or not, with raw state bytes, flags, priority (`priority_name`), condition (`con`, `condition`, `problem`), active scene (`sid`), battery, overheat, report age |
 | `GET /api/faults` | Faults the units report about themselves (below); 503 while any, or while nothing could be read |
 | `GET /api/network` | The network's structure: units with their fixture, kind, channels and control layout; groups with their members; scenes. Never its keys or its id |
@@ -65,6 +65,16 @@ the one full fetch that brings it up to date), `mqtt` (`enabled`, `connected`, `
 `publish_age_s`, `reconnects`; `connected` is `null` and `state` is `off` while MQTT is disabled),
 `adapter` (`dev`, the HCI index; `address`, `hci_version`, `manufacturer`, `acl_mtu`, `acl_buffers`,
 all `null` until the adapter is open; `hci_errors`, failures that reopened it) and `errors_logged`.
+
+### Switch events
+
+`switch_events[]` in `/api/status` lists the last 16 presses of the network's switches and remotes,
+and events of its units' wired inputs, newest first: the `unit` and its `name`, `kind` (`button` or
+`input`), `number` (from 1), `type`, `held_ms` and `s_ago`. A button gives `press` when it goes down
+and, when it comes up, `short_release` or `long_release` (held 500 ms or more), or `release` when
+its press was not heard. An input gives `input` with its `payload` in hex (what the bytes mean is not
+public). A press the mesh repeats, or both sessions hear, is one press. Home Assistant gets the same
+as event entities ([docs/home-assistant.md](home-assistant.md)).
 
 ### Fixture faults
 

@@ -292,6 +292,7 @@ def test_status_has_every_part_and_the_service_as_device(port: int) -> None:
         "groups",
         "scenes",
         "faults",
+        "switch_events",
         "device",
     ]
     assert s["faults"] is None  # the service has not looked at the units

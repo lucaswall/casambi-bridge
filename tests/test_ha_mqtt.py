@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -239,4 +240,40 @@ def test_a_connection_announces_and_commands_reach_the_mesh(monkeypatch: pytest.
         assert ha_mqtt.status()["state"] == "off"
     finally:
         ha_mqtt.end()
+        client.done.set()
+
+
+def test_a_button_s_first_press_announces_its_entity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from casambi_bridge.switch_events import Event
+
+    monkeypatch.setattr(ha_mqtt.mqtt, "Client", FakeClient)
+    monkeypatch.setattr(mesh, "ready", lambda: True)
+    monkeypatch.setattr(mesh, "settling", lambda: False)
+    monkeypatch.setattr(mesh, "stats", lambda: mesh.Stats())
+    monkeypatch.setattr(mesh, "take_changed", lambda: 0)
+    ha_mqtt.begin(config("broker.example"), network())
+    client = ha_mqtt._s.client
+    assert isinstance(client, FakeClient)
+    try:
+        assert mesh._switch_listener is ha_mqtt._on_switch
+        client.connected = True
+        uid = topics.unit_event_uid("00000000-0000-4000-8000-000000000001", "button", 0)
+        ha_mqtt._on_switch(Event(1, "button", 0, "press", 0))
+        ha_mqtt._on_switch(Event(1, "button", 0, "short_release", 0, held_ms=120))
+        assert client.published[0][:1] == (topics.discovery_topic("event", uid),)
+        assert client.published[0][2] is True  # discovery is retained
+        events = [(t, p, r) for t, p, r in client.published if t == "casambi/unit/1/button/1"]
+        assert [json.loads(p)["event_type"] for _t, p, _r in events] == ["press", "short_release"]
+        assert not any(r for _t, _p, r in events)  # events are not
+        assert sum(t.startswith("homeassistant/event/") for t, _p, _r in client.published) == 1
+        ha_mqtt._on_switch(Event(99, "button", 0, "press", 0))  # not a unit of this network
+        assert not any("/unit/99/" in t for t, _p, _r in client.published)
+        # Announced again with the rest when Home Assistant restarts.
+        client.published.clear()
+        client.on_connect(client, None, None, SimpleNamespace(is_failure=False), None)
+        ha_mqtt.loop()
+        assert topics.discovery_topic("event", uid) in client.topics()
+    finally:
+        ha_mqtt.end()
+        mesh.set_switch_listener(None)
         client.done.set()

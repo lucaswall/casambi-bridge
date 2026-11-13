@@ -184,6 +184,7 @@ def test_the_main_session_takes_over_the_standby_s_link() -> None:
     assert e.link is c.link and e.key == b"new" and e.in_counter == 77 and e.cccd == 10
     s = e.stats_copy()
     assert s.gateway_unit == 20 and s.mtu == 158 and s.auth_proof == 1 and s.link_rssi == -71
+    assert s.via_unit == 20 and s.via_reason == "the standby took over"
     assert s.promotions == 1 and s.drops == 1 and s.drops_timeout == 1
     assert e.ready_flag and e.nodes.target().unit == 20
     assert sb.e is None and sb.state == "waiting" and sb.retry_ms == 0  # the next standby, soon

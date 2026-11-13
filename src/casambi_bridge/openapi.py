@@ -705,6 +705,14 @@ OPENAPI: Schema = {
                     "lights": _OBJECTS,
                     "groups": _OBJECTS,
                     "scenes": _OBJECTS,
+                    "switch_events": {
+                        "type": "array",
+                        "items": _OBJECT,
+                        "description": "The last 16 presses of the network's switches and inputs of its "
+                        "units, newest first: unit, name, kind (button or input), number (from 1), type "
+                        "(press, short_release, long_release, release; input), held_ms, payload (an "
+                        "input's bytes, hex), s_ago",
+                    },
                     "faults": {
                         "type": "array",
                         "nullable": True,
