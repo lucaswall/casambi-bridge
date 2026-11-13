@@ -22,6 +22,9 @@ API_ROUTES: tuple[ApiRoute, ...] = (
     ),
     ApiRoute("GET", "/api/status", "live state: link, radio, network, lights, groups, scenes, device"),
     ApiRoute("GET", "/api/units", "every unit's raw state, flags, battery and overheat"),
+    ApiRoute(
+        "GET", "/api/faults", "fixture faults: overheat, low battery, a problem condition; 503 while any"
+    ),
     ApiRoute("GET", "/api/network", "units with their fixtures and controls, groups with members, scenes"),
     ApiRoute("GET", "/api/commands", "recent commands and what became of each; ?ticket=N for one"),
     ApiRoute("GET", "/api/log", "the log as JSON; ?since=N for newer lines, ?errors=1 for the fault ring"),

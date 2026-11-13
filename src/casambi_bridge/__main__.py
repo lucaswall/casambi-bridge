@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any
 
-from . import cloud, config, ha_mqtt, health, mesh, network_doc, web
+from . import cloud, config, fixture_health, ha_mqtt, health, mesh, network_doc, web
 from .casambi_crypto import self_test
 from .casambi_model import Network
 from .casambi_protocol import MAX_TESTED_PROTOCOL
@@ -54,6 +54,7 @@ class Service:
         self.restart_asked: str | None = None
         self.started_at = time.time()
         self.health = health.Record(since=self.started_at)
+        self.fixtures = fixture_health.Watch()
 
     # ---------------------------------------------------------------- the network
 
@@ -98,6 +99,16 @@ class Service:
 
     def down_s(self) -> int:
         return health.down_s(self.health, mesh.ready(), time.time())
+
+    def watch_fixtures(self) -> None:
+        if not self.network_loaded:
+            return
+        with mesh.model_lock:
+            rs = fixture_health.readings(self.network)
+        self.fixtures.observe(rs, uptime_ms())
+
+    def faults(self, within_ms: int, kinds: tuple[str, ...]) -> list[fixture_health.Check] | None:
+        return self.fixtures.report(uptime_ms(), within_ms, kinds)
 
     def note_health(self) -> None:
         if health.note(self.health, mesh.ready(), time.time()):
@@ -260,6 +271,7 @@ class Service:
                 started_at=self.started_at,
                 mqtt=self.mqtt_state if cfg.mqtt_enabled else None,
                 down_s=self.down_s,
+                faults=self.faults,
             ),
         )
         ha_mqtt.begin(cfg, self.network)
@@ -276,6 +288,7 @@ class Service:
 
         while not self.stop.wait(0.5):
             self.note_health()
+            self.watch_fixtures()
             self.refresh_on_refusal()
             if self.restart_asked is not None:
                 time.sleep(RESTART_DELAY_S)

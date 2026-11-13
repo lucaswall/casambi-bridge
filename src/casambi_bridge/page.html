@@ -45,6 +45,7 @@ details[open] summary{margin-bottom:8px}
 </style></head><body><main>
 <h1>casambi-bridge <span id="stale">connecting</span></h1>
 <div class="card"><h2>Mesh link <button id="reconnect">Reconnect</button></h2><div class="grid" id="link"></div></div>
+<div class="card"><h2>Fixture faults</h2><div class="grid" id="faults"></div></div>
 <div class="card"><h2>Groups</h2><div id="groups"></div></div>
 <div class="card"><h2>Lights</h2><p id="msg"></p><div id="lights"></div></div>
 <div class="card"><h2>Scenes</h2><div class="scenes" id="scenes"></div></div>
@@ -179,6 +180,8 @@ async function status(){
    ["packets","in "+k.packets_in+" · out "+k.packets_out+" · bad "+k.bad_packets,k.bad_packets?"warn":""],
    ["switch packets",k.switch_packets+" · frames "+k.switch_frames+" ("+k.switch_copies+" copies) · client frames "+k.client_frames],["network config packet",config(k.config)],
    ["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" dropped)":"")]]);
+  rows($("faults"),s.faults===null?[["-","the units have not been read yet"]]:!s.faults.length?[["none","no overheat, low battery or problem condition in the last hour","ok"]]:
+   s.faults.map(f=>[f.name+" (unit "+f.unit+")",f.detail+(f.active?" · since "+ago(f.first_s_ago):" · cleared, last seen "+ago(f.last_s_ago)),f.active?"bad":"warn"]));
   groups(s.groups);lights(s.lights);scenes(s.scenes);
   $("survey").textContent=k.surveying?"Listening…":"Listen";$("survey").disabled=k.surveying;
   heard(s.heard);

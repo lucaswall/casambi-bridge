@@ -238,6 +238,31 @@ OPENAPI: Schema = {
                 },
             }
         },
+        "/api/faults": {
+            "get": {
+                "summary": (
+                    "Faults the units report about themselves: an overheat flag (online units), a battery "
+                    "at or below 20 %, a problem in the unit's condition byte (online units; a power "
+                    "failure, what a light cut at the wall says, is not one). A fault counts while it is "
+                    "reported and for within_s after it was last seen, so a flag raised between two "
+                    "reads is still caught. 200 when every check read its units and found nothing; 503 "
+                    "for a fault (listed) or when nothing could be read (determined false)"
+                ),
+                "parameters": [
+                    _query(
+                        "kind",
+                        {"type": "string", "enum": ["overheat", "battery_low", "condition"]},
+                        "One check only; all of them when left out",
+                    ),
+                    _query("within_s", _int(0, 86400), "How far back a cleared fault still counts; 3600"),
+                ],
+                "responses": {
+                    "200": _json("No fault", _ref("schemas", "Faults")),
+                    "400": _BAD,
+                    "503": _json("A fault, or nothing could be read", _ref("schemas", "Faults")),
+                },
+            }
+        },
         "/api/network": {
             "get": {
                 "summary": (
@@ -481,6 +506,46 @@ OPENAPI: Schema = {
                     },
                 },
             },
+            "Faults": {
+                "type": "object",
+                "properties": {
+                    "ok": {"type": "boolean"},
+                    "determined": {
+                        "type": "boolean",
+                        "description": "Every check read at least one of its units (or had none to read)",
+                    },
+                    "within_s": {"type": "integer"},
+                    "checks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string"},
+                                "watched": {"type": "integer", "description": "Units that carry it"},
+                                "reported": {"type": "integer", "description": "Of those, units read"},
+                                "determined": {"type": "boolean"},
+                                "faults": {"type": "integer"},
+                            },
+                        },
+                    },
+                    "faults": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string", "enum": ["overheat", "battery_low", "condition"]},
+                                "unit": {"type": "integer"},
+                                "name": {"type": "string"},
+                                "detail": {"type": "string"},
+                                "active": {"type": "boolean", "description": "Still reported now"},
+                                "first_s_ago": {"type": "integer"},
+                                "last_s_ago": {"type": "integer"},
+                            },
+                        },
+                    },
+                    "error": {"type": "string", "description": "Why nothing could be read"},
+                },
+            },
             "Health": {
                 "type": "object",
                 "properties": {
@@ -626,6 +691,13 @@ OPENAPI: Schema = {
                     "lights": _OBJECTS,
                     "groups": _OBJECTS,
                     "scenes": _OBJECTS,
+                    "faults": {
+                        "type": "array",
+                        "nullable": True,
+                        "items": _OBJECT,
+                        "description": "As GET /api/faults lists them within the last hour; null before the "
+                        "units were read",
+                    },
                     "device": _OBJECT,
                 },
             },

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from . import health, mesh
+from . import fixture_health, health, mesh
 from .api_routes import API_ROUTES
 from .casambi_model import (
     MAX_STATE,
@@ -113,6 +113,9 @@ class Hooks:
     mqtt: Callable[[], MqttState] | None = None  # None while MQTT is disabled
     # Seconds without a ready session, across restarts (health.py); 0 while ready.
     down_s: Callable[[], int] | None = None
+    # Fixture faults within the window, in ms, for the kinds asked (fixture_health.py); None
+    # before the units have been looked at once (no network loaded yet).
+    faults: Callable[[int, tuple[str, ...]], list[fixture_health.Check] | None] | None = None
 
 
 @dataclass
@@ -591,6 +594,8 @@ def _status() -> Json:
         "lights": lights,
         "groups": groups,
         "scenes": scenes,
+        # Within the last hour, as the host's monitor reads them; null before the units were read.
+        "faults": (_faults(3600, fixture_health.KINDS) or {}).get("faults"),
         "device": _device(),
     }
 
@@ -825,6 +830,59 @@ def send_health(req: _Request) -> _Reply:
     }
     # 503 only when the caller set a threshold and the session has been down longer.
     return _json(body) if ok else _json(body, 503)
+
+
+def _fault_json(f: fixture_health.Fault, now_ms: int) -> Json:
+    return {
+        "kind": f.kind,
+        "unit": f.unit,
+        "name": f.name,
+        "detail": f.detail,
+        "active": f.active,
+        "first_s_ago": (now_ms - f.first_ms) // 1000,
+        "last_s_ago": (now_ms - f.last_ms) // 1000,
+    }
+
+
+def _faults(within_s: int, kinds: tuple[str, ...]) -> Json | None:
+    hook = _hook().faults
+    now = uptime_ms()
+    checks = hook(within_s * 1000, kinds) if hook is not None else None
+    if checks is None:
+        return None
+    return {
+        "ok": all(c.ok for c in checks),
+        "determined": all(c.determined for c in checks),
+        "within_s": within_s,
+        "checks": [
+            {
+                "kind": c.kind,
+                "watched": c.watched,
+                "reported": c.reported,
+                "determined": c.determined,
+                "faults": len(c.faults),
+            }
+            for c in checks
+        ],
+        "faults": [_fault_json(f, now) for c in checks for f in c.faults],
+    }
+
+
+def send_faults(req: _Request) -> _Reply:
+    """200 when every check asked for read its units and found nothing; 503 for a fault (it is in
+    the body) or when nothing could be read: a monitor sees both, as the health check's 503 does."""
+    kinds: tuple[str, ...] = fixture_health.KINDS
+    if "kind" in req.args:
+        if req.args["kind"] not in fixture_health.KINDS:
+            return reply_json(400, False, None, "kind must be one of " + ", ".join(fixture_health.KINDS))
+        kinds = (req.args["kind"],)
+    within = _arg_int(req, "within_s", 0, 86400) if "within_s" in req.args else 3600
+    if within is None:
+        return reply_json(400, False, None, "within_s must be 0-86400 seconds")
+    body = _faults(within, kinds)
+    if body is None:
+        return _json({"ok": False, "determined": False, "error": "no network loaded yet"}, 503)
+    return _json(body, 200 if body["ok"] else 503)
 
 
 def send_status(req: _Request) -> _Reply:
@@ -1168,6 +1226,7 @@ def _register() -> None:
     route("/api/health", "GET", send_health)
     route("/api/status", "GET", send_status)
     route("/api/units", "GET", send_units)
+    route("/api/faults", "GET", send_faults)
     route("/api/network", "GET", send_network)
     route("/api/commands", "GET", send_commands)
     route("/api/log", "GET", send_log_json)

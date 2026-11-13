@@ -40,8 +40,9 @@ its own machine-readable description:
 | Endpoint | What it gives |
 |----------|---------------|
 | `GET /api/health` | `{ok, phase, ready, down_s, uptime_s, network, build}` for the host's health monitor. `down_s` is how long the service has gone without a ready session, counted across restarts (a crash loop keeps counting), 0 while ready. A stop by signal (a deploy, `make stop`, the host shutting down) is not counted: the count resumes where it stood. After a crash or a kill it can overstate the outage by up to 60 s, the interval at which a ready session is recorded; keep thresholds above that. 200 while the server runs; with `?max_down_s=N` it answers 503 (and `ok: false`) once `down_s` is above N, so a monitor sees the session's absence, not only the process. `network` says a network is loaded, `phase` is `link.phase` |
-| `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `answerers[]` (other devices that answered an active survey), `network`, `lights[]`, `groups[]`, `scenes[]`, `device` (the service) |
+| `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `answerers[]` (other devices that answered an active survey), `network`, `lights[]`, `groups[]`, `scenes[]`, `faults[]` (fixture faults of the last hour), `device` (the service) |
 | `GET /api/units` | `{units: [...]}`: every unit, light or not, with raw state bytes, flags, priority (`priority_name`), condition (`con`, `condition`, `problem`), active scene (`sid`), battery, overheat, report age |
+| `GET /api/faults` | Faults the units report about themselves (below); 503 while any, or while nothing could be read |
 | `GET /api/network` | The network's structure: units with their fixture, kind, channels and control layout; groups with their members; scenes. Never its keys or its id |
 | `GET /api/commands` | `{commands: [...]}`: the last 64 commands and what became of each; `?ticket=N` for one |
 | `GET /api/log` | The log as JSON lines; `?since=N` for newer lines only; `?errors=1` for the fault ring |
@@ -63,6 +64,26 @@ the one full fetch that brings it up to date), `mqtt` (`enabled`, `connected`, `
 `publish_age_s`, `reconnects`; `connected` is `null` and `state` is `off` while MQTT is disabled),
 `adapter` (`dev`, the HCI index; `address`, `hci_version`, `manufacturer`, `acl_mtu`, `acl_buffers`,
 all `null` until the adapter is open; `hci_errors`, failures that reopened it) and `errors_logged`.
+
+### Fixture faults
+
+`GET /api/faults` runs three checks over the units' own reports, each its own with `?kind=`:
+
+| `kind` | A fault | Read from |
+|--------|---------|-----------|
+| `overheat` | the overheat flag set | units with an overheat control, while online (an offline unit is unpowered) |
+| `battery_low` | a battery at or below 20 % | units with a battery, from their last report (they sleep, and read offline between presses) |
+| `condition` | a problem in the unit's condition byte, as the official app flags it | online units; a power failure alone is what a light cut at the wall says, and is not one |
+
+The service looks at the units twice a second, so a flag raised and cleared between two reads is
+still caught: a fault counts while it is reported (`active: true`) and for `within_s` after it was
+last seen (3600 by default, the host monitor's period). Each fault carries the unit's `unit` id,
+`name`, `detail` (`battery 12 %`), `first_s_ago` and `last_s_ago`. `checks[]` says how many units
+each check `watched` and how many it could read (`reported`). The answer is 200 when every check
+read its units and found nothing; 503 when there is a fault, or when a check could read none of its
+units (`determined: false`: right after a start, before the units' first report, or with no network
+loaded). Only this run is remembered; a unit still at fault reports it again in the next session's
+state burst. `/api/status` carries the same list under `faults`.
 
 ### Following the log
 

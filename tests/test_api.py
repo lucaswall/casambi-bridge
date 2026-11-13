@@ -283,7 +283,18 @@ def test_health_answers_503_past_the_callers_threshold(port: int, monkeypatch: p
 def test_status_has_every_part_and_the_service_as_device(port: int) -> None:
     status, s = get(port, "/api/status")
     assert status == 200
-    assert list(s) == ["link", "heard", "answerers", "network", "lights", "groups", "scenes", "device"]
+    assert list(s) == [
+        "link",
+        "heard",
+        "answerers",
+        "network",
+        "lights",
+        "groups",
+        "scenes",
+        "faults",
+        "device",
+    ]
+    assert s["faults"] is None  # the service has not looked at the units
     assert s["link"]["phase"] == "idle" and s["link"]["via"] is None and s["link"]["probe"] is None
     assert s["link"]["radio"] == {"sessions": True}
     assert s["network"]["units"] == 2 and s["network"]["cloud_age_s"] is None
@@ -544,3 +555,32 @@ def test_a_command_with_no_network_is_a_503_with_its_ticket(
         status, _headers, body = call(port, "POST", path)
         reply = json.loads(body)
         assert status == 503 and reply["ticket"] == 8, path
+
+
+def test_faults_answer_503_with_the_fault_and_200_without(port: int) -> None:
+    from casambi_bridge import fixture_health as fh
+    from casambi_bridge import web
+    from casambi_bridge.log import uptime_ms
+
+    hooks = web._hook()
+    watch = fh.Watch()
+    old = hooks.faults
+    # The service's clock, as the web layer reads it for the ages.
+    hooks.faults = lambda within_ms, kinds: watch.report(uptime_ms(), within_ms, kinds)
+    try:
+        status, body = get(port, "/api/faults")
+        assert status == 503 and body["determined"] is False  # nothing observed yet
+        watch.observe(
+            [fh.Reading(fh.OVERHEAT, 5, "Lamp", True, True, "overheat flag set")], uptime_ms() - 4000
+        )
+        status, body = get(port, "/api/faults?kind=overheat")
+        assert status == 503 and [f["unit"] for f in body["faults"]] == [5]
+        assert body["faults"][0]["first_s_ago"] in (4, 5)
+        status, body = get(port, "/api/faults?kind=battery_low")
+        assert status == 200 and body["ok"] and body["faults"] == []
+        status, s = get(port, "/api/status")
+        assert [f["kind"] for f in s["faults"]] == ["overheat"]
+        assert get(port, "/api/faults?kind=heat")[0] == 400
+        assert get(port, "/api/faults?within_s=x")[0] == 400
+    finally:
+        hooks.faults = old
