@@ -435,7 +435,12 @@ OPENAPI: Schema = {
                         "sessions",
                         _FLAG,
                         "0: end the session up and dial none, so probes run at once; 1 by default",
-                    )
+                    ),
+                    _query(
+                        "standby",
+                        _FLAG,
+                        "0: hold no standby session; 1 by default (STANDBY in .env sets it at start)",
+                    ),
                 ],
                 "responses": {
                     "200": _json("Applied", _REPLY),
@@ -445,6 +450,15 @@ OPENAPI: Schema = {
                 },
             }
         },
+        "/api/failover": _action(
+            "A test of the standby session: the main link ends as a drop would and the standby takes "
+            "over, with no outage. Read link.promotions and link.standby in /api/status. No light changes",
+            "Failing over",
+            {
+                "409": _json("No standby session is up (link.standby.state)", _ERROR),
+                "503": _NO_RADIO,
+            },
+        ),
         "/api/refresh": _action(
             "Check the network in the Casambi cloud; read network.cloud in /api/status", "Fetching"
         ),

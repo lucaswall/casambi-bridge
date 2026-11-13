@@ -1,0 +1,195 @@
+"""The standby session: which unit it goes to, how it is retried, and the main session taking it
+over. A fake adapter stands in for the radio; the real two-session behaviour was measured on the
+host (docs/radio.md)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from casambi_bridge import mesh
+from casambi_bridge.advert_table import AdvSlot
+from casambi_bridge.casambi_model import Control, ControlType, FixtureType, Network, Unit
+from casambi_bridge.casambi_protocol import MIN_PROTOCOL
+from casambi_bridge.connect_policy import NODE_ADVERT_LEN, End, Via
+from casambi_bridge.hci import Link
+
+DIMMER = FixtureType(id=1, model="Dim", state_len=1, control=[Control(ControlType.Dimmer, 0, 8, 255, False)])
+
+
+class FakeHci:
+    """What the standby asks of the adapter, with no radio behind it."""
+
+    def __init__(self) -> None:
+        self.sock = object()
+        self.scanning = False
+        self.scans = 0
+        self.on_wait: Any = None
+        self.on_adv: Any = None
+        self.connect_result: tuple[Link | None, int] = (None, 0x3E)
+        self.disconnected: list[int] = []
+
+    def scan_start(self, active: bool, interval: int = 96, window: int = 96) -> None:
+        self.scanning = True
+        self.scans += 1
+
+    def scan_stop(self) -> None:
+        self.scanning = False
+
+    def connect(self, address: str, address_type: int, p: Any, timeout: float) -> tuple[Link | None, int]:
+        return self.connect_result
+
+    def disconnect(self, link: Link, reason: int = 0x13) -> None:
+        link.lost = True
+        self.disconnected.append(link.handle)
+
+    def read_rssi(self, link: Link) -> int:
+        return -70
+
+
+def network() -> Network:
+    units = [
+        Unit(device_id=i, name=f"L{i}", type=0, reported=True, heard=True, online=True) for i in (20, 43, 39)
+    ]
+    return Network(id="n", name="t", revision=1, protocol=10, key=b"\x01" * 16, types=[DIMMER], units=units)
+
+
+def engine() -> mesh._Engine:
+    e = mesh._Engine(network(), "00:00:5e:00:53:01")
+    e.hci = FakeHci()  # type: ignore[assignment]
+    return e
+
+
+def heard(e: mesh._Engine, unit: int, rssi: int, network: bool = False) -> AdvSlot:
+    """A unit's own advertisement (or the network address's), heard twice just now."""
+    s = next(s for s in e.adv if not s.used)
+    s.used, s.unit, s.rssi, s.samples, s.network, s.connectable = True, unit, rssi, 2, network, True
+    s.len, s.protocol, s.seen = NODE_ADVERT_LEN, MIN_PROTOCOL, mesh.millis()
+    s.text = f"00:00:5e:00:53:{unit & 0xFF:02x}"
+    s.addr = bytes(reversed(bytes.fromhex(s.text.replace(":", ""))))
+    return s
+
+
+def test_the_standby_is_the_strongest_other_unit_never_the_serving_one() -> None:
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    e.s.gateway_unit = 43
+    heard(e, 43, -60)  # serving the main session: one link per unit
+    heard(e, -1, -55, network=True)  # its own identity
+    heard(e, 39, -82)
+    heard(e, 20, -76)
+    slot = sb.pick(mesh.millis())
+    assert slot is not None and slot.unit == 20
+    sb.avoid[20] = mesh.millis()  # its dial failed just now
+    slot = sb.pick(mesh.millis())
+    assert slot is not None and slot.unit == 39
+
+
+def test_it_waits_for_the_main_session_then_searches_then_dials(monkeypatch: pytest.MonkeyPatch) -> None:
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    dialled: list[int] = []
+    monkeypatch.setattr(sb, "dial", lambda slot: dialled.append(slot.unit))
+    e.ready_since = mesh.millis()
+    sb.tick()
+    assert sb.state == "waiting"  # the main session settles first
+    e.ready_since = (mesh.millis() - mesh.STANDBY_AFTER_MS - 1) & 0xFFFFFFFF
+    sb.tick()
+    assert sb.state == "searching" and e.hci.scanning  # type: ignore[attr-defined]
+    sb.tick()
+    assert dialled == []  # nothing heard yet
+    heard(e, 20, -76)
+    sb.tick()
+    assert dialled == [20] and not e.hci.scanning  # type: ignore[attr-defined]
+
+
+def test_a_search_that_hears_nothing_is_tried_again_later() -> None:
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    e.ready_since = (mesh.millis() - mesh.STANDBY_AFTER_MS - 1) & 0xFFFFFFFF
+    sb.tick()
+    sb.tick()
+    sb.search_from = (mesh.millis() - mesh.STANDBY_SEARCH_MS - 1) & 0xFFFFFFFF
+    sb.tick()
+    assert sb.state == "waiting" and sb.retry_ms == mesh.STANDBY_RETRY_MS[0]
+    assert "no other unit heard" in e.stats_copy().standby_last
+
+
+def test_a_failed_dial_avoids_that_unit_and_backs_off() -> None:
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    slot = heard(e, 20, -76)
+    sb.dial(slot)  # the fake adapter answers 0x3e: never established
+    assert sb.state == "waiting" and 20 in sb.avoid and sb.e is None
+    s = e.stats_copy()
+    assert s.standby_dials == 1 and s.standby_failures == 1 and "unit 20" in s.standby_last
+    assert e.hci.on_wait == e.beat  # type: ignore[attr-defined]
+    # The main session's failure count and the fault ring are not the standby's.
+    assert s.failures == 0
+
+
+def test_the_main_session_takes_over_the_standby_s_link() -> None:
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    old = Link(0x40, "00:00:5e:00:53:2b", 30, 0, 400)
+    old.lost, old.reason = True, 0x08
+    e.link = old
+    e.key, e.out_counter, e.ready_since, e.ready_flag = b"old", 9, mesh.millis(), True
+    e.s.gateway_unit = 43
+    c = mesh._Engine(e.net, e.address, role="standby ")
+    c.link = Link(0x41, "00:00:5e:00:53:14", 30, 0, 400, mtu=158)
+    c.key, c.nonce, c.vh, c.cccd, c.out_counter, c.in_counter = b"new", b"n" * 16, 9, 10, 2, 77
+    c.ready_since = mesh.millis()
+    c.s.gateway_unit, c.s.mtu, c.s.auth_proof = 20, 158, 1
+    sb.e, sb.via, sb.state = c, Via(bytes(6), 1, 20), "up"
+    e.s.standby_rssi = -71
+    e.promote(End.Dropped)
+    assert e.link is c.link and e.key == b"new" and e.in_counter == 77 and e.cccd == 10
+    s = e.stats_copy()
+    assert s.gateway_unit == 20 and s.mtu == 158 and s.auth_proof == 1 and s.link_rssi == -71
+    assert s.promotions == 1 and s.drops == 1 and s.drops_timeout == 1
+    assert e.ready_flag and e.nodes.target().unit == 20
+    assert sb.e is None and sb.state == "waiting" and sb.retry_ms == 0  # the next standby, soon
+
+
+def test_an_asked_failover_hangs_up_the_main_link_and_counts_no_drop() -> None:
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    e.link = Link(0x40, "00:00:5e:00:53:2b", 30, 0, 400)
+    c = mesh._Engine(e.net, e.address, role="standby ")
+    c.link = Link(0x41, "00:00:5e:00:53:14", 30, 0, 400)
+    c.ready_since = mesh.millis()
+    sb.e, sb.state = c, "up"
+    e.promote(End.Asked)
+    assert e.hci.disconnected == [0x40]  # type: ignore[attr-defined]
+    s = e.stats_copy()
+    assert s.promotions == 1 and s.drops == 0
+
+
+def test_turning_it_off_ends_it() -> None:
+    e = engine()
+    sb = e.standby
+    assert sb is not None
+    c = mesh._Engine(e.net, e.address, role="standby ")
+    c.hci = e.hci
+    c.link = Link(0x41, "00:00:5e:00:53:14", 30, 0, 400)
+    sb.e, sb.state = c, "up"
+    e.standby_on = False
+    sb.tick()
+    assert sb.state == "off" and sb.e is None and e.hci.disconnected == [0x41]  # type: ignore[attr-defined]
+
+
+def test_failover_needs_a_standby(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mesh, "_e", None)
+    assert mesh.failover() == "no network loaded yet"
+    e = engine()
+    monkeypatch.setattr(mesh, "_e", e)
+    assert mesh.failover() == "no standby session is up"
+    assert not e.failover_flag.is_set()

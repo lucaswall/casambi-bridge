@@ -47,6 +47,30 @@ short: the network address, as the official app dials it; after three failures i
 strongest unit's own address for one attempt; a unit that fails is cooled down for 5 minutes. The
 page's Connect via and `POST /api/connect` override the choice for one attempt.
 
+## The standby session
+
+Beside the main session the service holds a second one, through another unit's own address: the
+adapter carries both links, and the mesh tells every session every unit's state. When the main link
+drops, the main session carries on through the standby's link at once: commands still waiting for
+their confirmation keep waiting on it, one cut off by the drop goes out again on it, and a new
+standby is dialled. Measured on this host (2026-11-13): two sessions held together through
+different units, every one of ten state changes switched by hand reached both, 0 to 447 ms apart;
+the standby held when the main session was hung up, and the main redialled in 1 s while it held.
+
+- **Another unit, always.** A unit takes one link from an adapter: a second link to the unit
+  serving the main session forms and drops during service discovery. The network address is the
+  serving unit's own identity, so the standby goes to another unit's own address, heard
+  advertising beside the session (a passive scan of 15 s at most), the strongest that the rules
+  under "How the target is chosen" would dial.
+- **When.** 10 s after the main session is ready, when no command is waiting and no survey runs.
+  The dial blocks the radio thread for a few seconds at most (3 s to link, then the handshake and
+  the state burst): the main session's reports are read meanwhile, and a command that arrives
+  waits for it. A failed search, dial or a dropped standby is tried again after 15 s, 30 s, 1, 2,
+  then 5 min; a unit whose dial failed is not dialled for it again for 5 min.
+- **What counts.** A drop the standby took over is a drop in `link.drops`, logged as a line, not
+  a fault; `link.promotions` counts takeovers. `POST /api/failover` ends the main link on purpose,
+  to test it. `STANDBY=0` in `.env`, or `POST /api/radio?standby=0`, holds none.
+
 ## What was measured
 
 On the host this was built on, an Intel laptop adapter in the same room as an ESP32 that could not

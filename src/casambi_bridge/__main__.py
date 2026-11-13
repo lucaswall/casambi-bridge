@@ -276,7 +276,7 @@ class Service:
         )
         ha_mqtt.begin(cfg, self.network)
         if self.network_loaded:
-            mesh.begin(self.network, cfg.casambi_address, cfg.hci_dev)
+            mesh.begin(self.network, cfg.casambi_address, cfg.hci_dev, cfg.standby)
         threading.Thread(target=self.cloud_loop, name="cloud", daemon=True).start()
 
         def on_signal(signum: int, _frame: Any) -> None:

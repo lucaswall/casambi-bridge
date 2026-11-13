@@ -40,7 +40,8 @@ API_ROUTES: tuple[ApiRoute, ...] = (
         "POST", "/api/survey", "listen for every advertiser for a few seconds; active=1 counts scan responses"
     ),
     ApiRoute("POST", "/api/probe", "link-layer test: dial an address with given parameters, then hang up"),
-    ApiRoute("POST", "/api/radio", "test settings: sessions (0 or 1); not kept across restarts"),
+    ApiRoute("POST", "/api/radio", "test settings: sessions and standby (0 or 1); not kept across restarts"),
+    ApiRoute("POST", "/api/failover", "end the main link as a drop would, for the standby to take over"),
     ApiRoute("POST", "/api/refresh", "fetch the network from the Casambi cloud"),
     ApiRoute("POST", "/api/restart", "restart the service, ending the Bluetooth session cleanly first"),
 )

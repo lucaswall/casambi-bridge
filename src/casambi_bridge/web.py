@@ -382,7 +382,19 @@ def _link(s: mesh.Stats, names: dict[int, str]) -> Json:
         "param_request": request,
         "surveying": s.surveying,
         "active_survey": s.active_survey,
-        "radio": {"sessions": mesh.radio().sessions},
+        "radio": dataclasses.asdict(mesh.radio()),
+        "standby": {
+            "state": s.standby_state,
+            "unit": _or_null(s.standby_unit >= 0, s.standby_unit),
+            "unit_name": names.get(s.standby_unit) if s.standby_unit >= 0 else None,
+            "rssi": _or_null(s.standby_rssi != 0, s.standby_rssi),
+            "session_s": s.standby_session_ms // 1000 if s.standby_state == "up" else None,
+            "dials": s.standby_dials,
+            "failures": s.standby_failures,
+            "drops": s.standby_drops,
+            "last": s.standby_last or None,
+        },
+        "promotions": s.promotions,
         "probe": _probe(mesh.probe_result()),
         "scan_responses_units": _or_null(s.active_survey, s.scan_responses_units),
         "scan_responses_other": _or_null(s.active_survey, s.scan_responses_other),
@@ -1184,15 +1196,27 @@ def set_radio(req: _Request) -> _Reply:
     if refused := _same_origin(req):
         return refused
     r = dataclasses.replace(mesh.radio())
-    if "sessions" in req.args:
-        v = _arg_int(req, "sessions", 0, 1)
-        if v is None:
-            return reply_json(400, False, None, "sessions 0 or 1, please")
-        r.sessions = v == 1
+    for name in ("sessions", "standby"):
+        if name in req.args:
+            v = _arg_int(req, name, 0, 1)
+            if v is None:
+                return reply_json(400, False, None, f"{name} 0 or 1, please")
+            setattr(r, name, v == 1)
     why = mesh.set_radio(r)
     if why is not None:
         return reply_json(503, False, None, why)
     return reply_json(200, True, "set", "read link.radio in /api/status")
+
+
+def failover(req: _Request) -> _Reply:
+    """A test of the standby: the main link ends as a drop would, and the standby takes over."""
+    if refused := _same_origin(req):
+        return refused
+    why = mesh.failover()
+    if why is not None:
+        return reply_json(503 if not mesh.started() else 409, False, None, why)
+    logline("web", "failover asked for")
+    return reply_json(202, True, "failing over", "read link.promotions and link.standby in /api/status")
 
 
 def refresh(req: _Request) -> _Reply:
@@ -1241,6 +1265,7 @@ def _register() -> None:
     route("/api/survey", "POST", survey)
     route("/api/probe", "POST", probe_link)
     route("/api/radio", "POST", set_radio)
+    route("/api/failover", "POST", failover)
     route("/api/refresh", "POST", refresh)
     route("/api/restart", "POST", restart)
 

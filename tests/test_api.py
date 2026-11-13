@@ -296,7 +296,8 @@ def test_status_has_every_part_and_the_service_as_device(port: int) -> None:
     ]
     assert s["faults"] is None  # the service has not looked at the units
     assert s["link"]["phase"] == "idle" and s["link"]["via"] is None and s["link"]["probe"] is None
-    assert s["link"]["radio"] == {"sessions": True}
+    assert s["link"]["radio"] == {"sessions": True, "standby": True}
+    assert s["link"]["standby"]["state"] == "off" and s["link"]["promotions"] == 0
     assert s["network"]["units"] == 2 and s["network"]["cloud_age_s"] is None
     lamp, switch = s["lights"]
     assert lamp["name"] == "Lamp" and lamp["kind"] == "dimmer" and lamp["on"] and lamp["brightness"] == 128
@@ -584,3 +585,20 @@ def test_faults_answer_503_with_the_fault_and_200_without(port: int) -> None:
         assert get(port, "/api/faults?within_s=x")[0] == 400
     finally:
         hooks.faults = old
+
+
+def test_failover_and_the_standby_setting(port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    from casambi_bridge import mesh
+
+    asked: list[Any] = []
+    monkeypatch.setattr(mesh, "set_radio", lambda r: asked.append(r))
+    status, _headers, body = call(port, "POST", "/api/radio?standby=0")
+    assert status == 200 and asked[-1].standby is False and asked[-1].sessions is True
+    assert call(port, "POST", "/api/radio?standby=2")[0] == 400
+    monkeypatch.setattr(mesh, "failover", lambda: None)
+    assert call(port, "POST", "/api/failover")[0] == 202
+    monkeypatch.setattr(mesh, "failover", lambda: "no standby session is up")
+    assert call(port, "POST", "/api/failover")[0] == 409
+    monkeypatch.setattr(mesh, "started", lambda: False)
+    monkeypatch.setattr(mesh, "failover", lambda: "no network loaded yet")
+    assert call(port, "POST", "/api/failover")[0] == 503

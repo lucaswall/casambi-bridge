@@ -175,7 +175,8 @@ async function status(){
    ["connection",k.interval_ms?k.interval_ms+" ms interval · "+k.supervision_ms+" ms timeout · mtu "+k.mtu:"-"],
    ["gateway requests",k.param_requests+req(k.param_request)],
    ["attempts / sessions",k.attempts+" / "+k.sessions+(k.failures?" · "+k.failures+" failed":""),k.failures?"warn":""],["last failure",k.last_failure||"-"],
-   ["drops",drops(k),k.drops?"warn":""],["last disconnect",k.last_disconnect||"-"],
+   ["standby",standby(k),k.standby.state==="up"?"ok":k.standby.state==="off"?"":"warn"],
+   ["drops",drops(k)+(k.promotions?" · standby took over "+k.promotions+"×":""),k.drops?"warn":""],["last disconnect",k.last_disconnect||"-"],
    ["commands confirmed",confirmed(k.confirm),k.confirm.unconfirmed?"warn":""],["writes","last "+k.last_write_ms+" ms · max "+k.max_write_ms+" ms",k.max_write_ms>300?"warn":""],
    ["packets","in "+k.packets_in+" · out "+k.packets_out+" · bad "+k.bad_packets,k.bad_packets?"warn":""],
    ["switch packets",k.switch_packets+" · frames "+k.switch_frames+" ("+k.switch_copies+" copies) · client frames "+k.client_frames],["network config packet",config(k.config)],
@@ -196,6 +197,8 @@ async function status(){
  }catch(e){$("stale").textContent=why;$("stale").className="warn"}
 }
 const hx=v=>v===null?"-":hex(v);
+const standby=k=>{const b=k.standby;return b.state==="up"?"up through "+(b.unit_name||"unit")+" (unit "+b.unit+") · "+dbm(b.rssi)+" · "+dur(b.session_s):
+ b.state+(b.last?": "+b.last:"")+(b.failures||b.drops?" · "+b.failures+" failed dials, "+b.drops+" drops":"")};
 function unitLine(u){
  const parts=[u.id+" "+u.name,u.model||"no fixture",u.controls||"-"];
  if(!u.reported)parts.push("no report");

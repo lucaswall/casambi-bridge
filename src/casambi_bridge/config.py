@@ -25,6 +25,7 @@ class Config:
     mqtt_password: str = field(default="", repr=False)
     state_dir: Path = Path("/state")
     build: str = "unknown"
+    standby: bool = True  # hold a standby session through a second unit (docs/radio.md)
 
     @property
     def mqtt_enabled(self) -> bool:
@@ -66,4 +67,5 @@ def from_env(env: dict[str, str] | None = None) -> Config:
         mqtt_password=e.get("MQTT_PASSWORD", ""),
         state_dir=Path(e.get("STATE_DIR", "/state")),
         build=e.get("CASAMBI_BUILD", "unknown"),
+        standby=number("STANDBY", 1, 0, 1) == 1,
     )

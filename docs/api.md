@@ -51,6 +51,7 @@ its own machine-readable description:
 
 `link.phase` is one of `idle`, `scanning`, `connecting`, `handshake`, `reading the state burst`,
 `ready`, `waiting to retry`, `paused`. Commands go out only in `ready` (`link.ready`).
+`link.standby` and `link.promotions` describe the standby session (below).
 `link.auth` is the last authentication answer, kept after the attempt ends until the next answer
 is due: its first byte (`code`), length, the access `role` granted and its name (`access`:
 `denied`, `user`, `manager`, `admin`), and `gateway_proof`: `matched` or `mismatched` against the
@@ -137,7 +138,8 @@ say which).
 | `POST /api/survey` | optional `active=1`: listen for every advertiser for a few seconds (`settings.link.survey_ms`), beside the session or on the next attempt; read `heard[]` after. Active, it sends each a scan request and counts the answers (below) |
 | `POST /api/refresh` | none: ask for the network from the Casambi cloud on the next check (not within 10 s of the last). A changed network restarts the service to load it |
 | `POST /api/probe` | `via=<unit id>\|network` or `address=` (with `type=public\|random`), and optional connection parameters (below) |
-| `POST /api/radio` | `sessions`, 0 or 1 (below) |
+| `POST /api/radio` | `sessions` and `standby`, each 0 or 1 (below) |
+| `POST /api/failover` | none: end the main link as a drop would, for the standby to take over (below) |
 | `POST /api/restart` | none (below) |
 
 Parameters go in the query string. Light, group and scene commands reply
@@ -192,8 +194,21 @@ service's stall watchdog fed, and a stop ends it between dials.
 ### Test settings
 
 `POST /api/radio?sessions=0` ends the session and dials none, so probes run at once; set it back
-to 1 after. It is not kept across restarts. `link.radio` shows it. An engine that cannot apply it
+to 1 after. `standby=0` drops the standby session and holds none (`STANDBY` in `.env` sets it at
+start). Neither is kept across restarts. `link.radio` shows them. An engine that cannot apply it
 answers 503 with the reason.
+
+### The standby session
+
+The service holds a second session through another unit beside the main one
+([docs/radio.md](radio.md)); when the main link drops, the standby takes over with nothing missed.
+`link.standby` shows it: `state` (`off`, `waiting`, `searching`, `dialling`, `up`), the `unit`
+serving it and its `unit_name`, `rssi`, `session_s`, the `dials`, `failures` and `drops` so far,
+and `last`, what last happened to it in words. `link.promotions` counts the takeovers; a drop the
+standby took over still counts in `link.drops`. `POST /api/failover` tests it: 202 when a standby
+is up, and the main link ends as a drop would; then `link.promotions` grows, `link.session_s` and
+`link.via_unit` are the standby's, and a new standby is dialled. 409 when no standby is up. No
+light changes.
 
 ### Did the light change?
 
