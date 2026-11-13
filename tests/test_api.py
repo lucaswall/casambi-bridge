@@ -257,6 +257,7 @@ def test_health_is_cheap_and_always_200(port: int, radio: Radio, monkeypatch: py
         "phase": "idle",
         "ready": False,
         "down_s": 0,
+        "mqtt_down_s": None,
         "uptime_s": health["uptime_s"],
         "network": True,
         "build": "test",
@@ -278,6 +279,31 @@ def test_health_answers_503_past_the_callers_threshold(port: int, monkeypatch: p
     status, health = get(port, "/api/health?max_down_s=899")
     assert status == 503 and health["ok"] is False and health["down_s"] == 900
     assert get(port, "/api/health?max_down_s=soon")[0] == 400
+
+
+def test_health_answers_503_when_the_broker_is_gone_past_the_callers_threshold(
+    port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataclasses
+
+    from casambi_bridge import web
+
+    # MQTT off: a caller asking about the broker gets 503, since Home Assistant has no lights then.
+    status, health = get(port, "/api/health?max_mqtt_down_s=300")
+    assert status == 503 and health["mqtt_down_s"] is None
+    assert get(port, "/api/health")[0] == 200
+    assert get(port, "/api/health?max_mqtt_down_s=later")[0] == 400
+
+    down = {"s": 301}
+    monkeypatch.setattr(web, "_cfg", dataclasses.replace(web._cfg, mqtt_host="broker.example"))
+    monkeypatch.setattr(web._hook(), "mqtt", lambda: web.MqttState(False, "lost", 5, 1, down_s=down["s"]))
+    status, health = get(port, "/api/health?max_mqtt_down_s=300")
+    assert status == 503 and health["ok"] is False and health["mqtt_down_s"] == 301
+    down["s"] = 0
+    status, health = get(port, "/api/health?max_mqtt_down_s=300")
+    assert status == 200 and health["ok"] and health["mqtt_down_s"] == 0
+    _, s = get(port, "/api/status")
+    assert s["device"]["mqtt"]["down_s"] == 0
 
 
 def test_status_has_every_part_and_the_service_as_device(port: int) -> None:
@@ -315,6 +341,7 @@ def test_status_has_every_part_and_the_service_as_device(port: int) -> None:
         "state": "off",
         "publish_age_s": None,
         "reconnects": 0,
+        "down_s": None,
     }
     assert d["adapter"]["address"] == "00:00:5e:00:53:02" and d["network_current"] is True
 

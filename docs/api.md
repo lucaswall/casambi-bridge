@@ -39,7 +39,7 @@ its own machine-readable description:
 
 | Endpoint | What it gives |
 |----------|---------------|
-| `GET /api/health` | `{ok, phase, ready, down_s, uptime_s, network, build}` for the host's health monitor. `down_s` is how long the service has gone without a ready session, counted across restarts (a crash loop keeps counting), 0 while ready. A stop by signal (a deploy, `make stop`, the host shutting down) is not counted: the count resumes where it stood. After a crash or a kill it can overstate the outage by up to 60 s, the interval at which a ready session is recorded; keep thresholds above that. 200 while the server runs; with `?max_down_s=N` it answers 503 (and `ok: false`) once `down_s` is above N, so a monitor sees the session's absence, not only the process. `network` says a network is loaded, `phase` is `link.phase` |
+| `GET /api/health` | `{ok, phase, ready, down_s, mqtt_down_s, uptime_s, network, build}` for the host's health monitor. `down_s` is how long the service has gone without a ready session, counted across restarts (a crash loop keeps counting), 0 while ready. A stop by signal (a deploy, `make stop`, the host shutting down) is not counted: the count resumes where it stood. After a crash or a kill it can overstate the outage by up to 60 s, the interval at which a ready session is recorded; keep thresholds above that. 200 while the server runs; with `?max_down_s=N` it answers 503 (and `ok: false`) once `down_s` is above N, so a monitor sees the session's absence, not only the process. `mqtt_down_s` is how long since the MQTT broker was last connected (since the start when it never was), 0 while connected, null with MQTT off; with `?max_mqtt_down_s=N` it answers 503 once that is above N, or while MQTT is off. `network` says a network is loaded, `phase` is `link.phase` |
 | `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `answerers[]` (other devices that answered an active survey), `network`, `lights[]`, `groups[]`, `scenes[]`, `faults[]` (fixture faults of the last hour), `switch_events[]` (below), `device` (the service) |
 | `GET /api/units` | `{units: [...]}`: every unit, light or not, with raw state bytes, flags, priority (`priority_name`), condition (`con`, `condition`, `problem`), active scene (`sid`), battery, overheat, report age |
 | `GET /api/faults` | Faults the units report about themselves (below); 503 while any, or while nothing could be read |
@@ -62,7 +62,8 @@ to a session.
 memory), `python`, `restart_cause` (below), `boot_id`, `p256_self_test`, `address_ok`,
 `network_loaded`, `network_current` (the stored network is in this version's format; false until
 the one full fetch that brings it up to date), `mqtt` (`enabled`, `connected`, `state`,
-`publish_age_s`, `reconnects`; `connected` is `null` and `state` is `off` while MQTT is disabled),
+`publish_age_s`, `reconnects`, `down_s` (since the broker was last connected, 0 while it is);
+`connected` and `down_s` are `null` and `state` is `off` while MQTT is disabled),
 `adapter` (`dev`, the HCI index; `address`, `hci_version`, `manufacturer`, `acl_mtu`, `acl_buffers`,
 all `null` until the adapter is open; `hci_errors`, failures that reopened it) and `errors_logged`.
 

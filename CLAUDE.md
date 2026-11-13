@@ -56,10 +56,15 @@ lights that are off where you can, keep what changes brief, and put every light 
 
 ## Where this is in its life
 
-- **MQTT off** (`MQTT_HOST` empty). Nothing reaches Home Assistant until the owner says so.
-- **Additive.** Home Assistant's own `casambi_bt` integration stays the live path for the house.
-  Do not disable, reconfigure or repoint anything that depends on it; the cutover is the owner's
-  decision, taken after testing.
+- **The live path for the house.** Home Assistant's lights, groups and scenes are this service's,
+  over MQTT discovery (`docs/home-assistant.md`); its earlier integration is gone. Every Home
+  Assistant automation, dashboard, voice assistant and Apple Home accessory that drives the lights
+  goes through it, so a stop or a broken deploy is the house without lights: deploy only from a
+  green `make verify`, and check `/api/health` ready and MQTT connected (`/api/status`
+  `device.mqtt`) after.
+- **The entity ids are the house's.** Home Assistant automations, scripts and light groups name the
+  lights by entity id, and HomeKit and Google key them by unique id: never change a unique id or the
+  discovery object ids, and announce a renamed light through Home Assistant, not by a new id.
 
 ## RULE 2 — ONE PROCESS OWNS THE ADAPTER
 

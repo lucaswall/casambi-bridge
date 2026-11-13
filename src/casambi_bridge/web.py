@@ -98,6 +98,7 @@ class MqttState:
     state: str  # "connected", or why not, in words
     publish_age_s: int  # -1: never published
     reconnects: int
+    down_s: int = 0  # since the broker was last connected; 0 while it is
 
 
 @dataclass
@@ -522,6 +523,7 @@ def _mqtt() -> Json:
             "state": "off",
             "publish_age_s": None,
             "reconnects": 0,
+            "down_s": None,
         }
     m = st()
     return {
@@ -530,6 +532,7 @@ def _mqtt() -> Json:
         "state": m.state,
         "publish_age_s": _or_null(m.publish_age_s >= 0, m.publish_age_s),
         "reconnects": m.reconnects,
+        "down_s": m.down_s,
     }
 
 
@@ -822,6 +825,9 @@ def send_health(req: _Request) -> _Reply:
     max_down = _arg_int(req, "max_down_s", 0, 10**9) if "max_down_s" in req.args else None
     if "max_down_s" in req.args and max_down is None:
         return reply_json(400, False, None, "max_down_s must be a number of seconds")
+    max_mqtt = _arg_int(req, "max_mqtt_down_s", 0, 10**9) if "max_mqtt_down_s" in req.args else None
+    if "max_mqtt_down_s" in req.args and max_mqtt is None:
+        return reply_json(400, False, None, "max_mqtt_down_s must be a number of seconds")
     phase: str | None = None
     ready = False
     try:
@@ -831,17 +837,21 @@ def send_health(req: _Request) -> _Reply:
         pass  # liveness answers 200 whatever the radio thread is doing
     hook = _hook()
     down = hook.down_s() if hook.down_s is not None else None
-    ok = down is None or health.healthy(down, max_down)
+    mqtt_down = hook.mqtt().down_s if _cfg.mqtt_enabled and hook.mqtt is not None else None
+    # MQTT off fails a caller that asks for MQTT: Home Assistant has no lights then.
+    mqtt_ok = max_mqtt is None or (mqtt_down is not None and health.healthy(mqtt_down, max_mqtt))
+    ok = (down is None or health.healthy(down, max_down)) and mqtt_ok
     body = {
         "ok": ok,
         "phase": phase,
         "ready": ready,
         "down_s": down,
+        "mqtt_down_s": mqtt_down,
         "uptime_s": uptime_s(),
         "network": hook.facts().network_loaded,
         "build": _cfg.build,
     }
-    # 503 only when the caller set a threshold and the session has been down longer.
+    # 503 only when the caller set a threshold and the session, or MQTT, has been down longer.
     return _json(body) if ok else _json(body, 503)
 
 

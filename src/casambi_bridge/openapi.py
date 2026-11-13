@@ -180,7 +180,7 @@ OPENAPI: Schema = {
                     "For the host's health monitor: the link's phase, whether it is ready, how long "
                     "the service has gone without a ready session across restarts (down_s), the "
                     "uptime, whether a network is loaded, and the build. 200, or 503 when max_down_s "
-                    "is given and down_s exceeds it"
+                    "is given and down_s exceeds it, or max_mqtt_down_s and mqtt_down_s (or MQTT is off)"
                 ),
                 "parameters": [
                     {
@@ -189,14 +189,28 @@ OPENAPI: Schema = {
                         "required": False,
                         "description": "the caller's threshold: answer 503 when down_s is above it",
                         "schema": {"type": "integer", "minimum": 0},
-                    }
+                    },
+                    {
+                        "name": "max_mqtt_down_s",
+                        "in": "query",
+                        "required": False,
+                        "description": (
+                            "the caller's threshold for the broker: answer 503 when mqtt_down_s is above "
+                            "it, or MQTT is off"
+                        ),
+                        "schema": {"type": "integer", "minimum": 0},
+                    },
                 ],
                 "responses": {
                     "200": _json(
                         "Alive, and within the threshold if one was given", _ref("schemas", "Health")
                     ),
-                    "400": _json("max_down_s is not a number", _ERROR),
-                    "503": _json("No ready session for longer than max_down_s", _ref("schemas", "Health")),
+                    "400": _json("max_down_s or max_mqtt_down_s is not a number", _ERROR),
+                    "503": _json(
+                        "No ready session for longer than max_down_s, or no broker for longer than "
+                        "max_mqtt_down_s",
+                        _ref("schemas", "Health"),
+                    ),
                 },
             }
         },
@@ -572,6 +586,14 @@ OPENAPI: Schema = {
                             "Seconds without a ready session, counted across restarts from the last "
                             "ready moment (or the first start); 0 while ready. A stop by signal is not "
                             "counted; after a crash or a kill it can overstate the outage by up to 60 s"
+                        ),
+                    },
+                    "mqtt_down_s": {
+                        "type": "integer",
+                        "nullable": True,
+                        "description": (
+                            "Seconds since the MQTT broker was last connected (since the start when it "
+                            "never was); 0 while connected; null with MQTT off"
                         ),
                     },
                     "uptime_s": {"type": "integer"},

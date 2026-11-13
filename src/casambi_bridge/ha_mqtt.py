@@ -63,6 +63,7 @@ class _Session:
     retry_ms: int = RETRY_MIN_MS  # the wait after the next failure
     wait_ms: int = RETRY_MIN_MS  # the wait before the next attempt
     connections: int = 0
+    down_since: int = 0  # _millis() when the broker was last lost, or MQTT started
     refused: str = ""  # the broker's answer to the last CONNECT, when it was a refusal
     up: bool = False
     fresh: bool = False  # connected since loop() last announced
@@ -350,6 +351,7 @@ def _on_disconnect(_client: mqtt.Client, _userdata: Any, _flags: Any, reason: An
     if not _s.up or _s.stop.is_set():
         return
     _s.up = False
+    _s.down_since = _millis()
     _s.state = f"lost ({reason})"
     logerror("mqtt", f"connection {_s.state}")
 
@@ -434,6 +436,7 @@ def begin(
     _s.bridge = ha.Bridge(cfg.build, socket.gethostname(), cfg.http_port)
     _s.boot = int(time.time() - uptime_ms() / 1000)
     _s.host, _s.port, _s.enabled, _s.state = cfg.mqtt_host, cfg.mqtt_port, True, "connecting"
+    _s.down_since = _millis()
     client = mqtt.Client(CallbackAPIVersion.VERSION2, client_id=CLIENT_ID, reconnect_on_failure=False)
     if cfg.mqtt_user:
         client.username_pw_set(cfg.mqtt_user, cfg.mqtt_password or None)
@@ -546,6 +549,14 @@ def connected() -> bool:
 def publish_age_s() -> int:
     """-1 before the first publish."""
     return ((_millis() - _s.last_publish) & _U32) // 1000 if _s.published else -1
+
+
+def down_s() -> int:
+    """Seconds since the broker was last connected, or since MQTT started when it never was; 0
+    while connected (and with MQTT off)."""
+    if not _s.enabled or _connected():
+        return 0
+    return ((_millis() - _s.down_since) & _U32) // 1000
 
 
 def reconnects() -> int:

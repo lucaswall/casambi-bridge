@@ -132,6 +132,7 @@ class Service:
             state=ha_mqtt.state(),
             publish_age_s=ha_mqtt.publish_age_s(),
             reconnects=ha_mqtt.reconnects(),
+            down_s=ha_mqtt.down_s(),
         )
 
     # ---------------------------------------------------------------- cloud
