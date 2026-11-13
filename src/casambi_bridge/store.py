@@ -18,11 +18,16 @@ RESTART = "restart.json"
 class Store:
     def __init__(self, root: Path) -> None:
         self.root = root
+        self.owner: tuple[int, int] | None = None
 
     def begin(self) -> bool:
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             os.chmod(self.root, 0o700)
+            # The container runs as root for the HCI channel; what it writes belongs to whoever
+            # owns the directory on the host, so the host user can read and remove it.
+            st = self.root.stat()
+            self.owner = (st.st_uid, st.st_gid)
             return True
         except OSError as e:
             logerror("store", f"state directory {self.root} unusable: {e}")
@@ -37,6 +42,8 @@ class Store:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self.root / name)
+            if self.owner is not None and os.geteuid() == 0:
+                os.chown(self.root / name, *self.owner)
             return True
         except OSError as e:
             logerror("store", f"cannot write {name}: {e}")

@@ -113,25 +113,19 @@ def test_only_failures_and_short_sessions_back_off() -> None:
 
 
 def test_the_settle_ends_at_4_s_whatever_happened() -> None:
-    assert settle_done(4000, 2000, False, False, 0)
-    assert not settle_done(3999, 0, False, False, 3999)
-
-
-def test_the_minimum_holds_an_early_end_back() -> None:
-    assert not settle_done(1999, 2000, True, True, 1500)
-    assert settle_done(2000, 2000, True, True, 0)
-    assert settle_done(2000, 2000, False, True, 600)
+    assert settle_done(4000, False, False, 0)
+    assert not settle_done(3999, False, False, 3999)
 
 
 # casambi-bt-hass#33: a 375 ms gap inside one burst.
 def test_600_ms_of_quiet_after_a_report_ends_it() -> None:
-    assert settle_done(900, 0, False, True, 600)
-    assert not settle_done(900, 0, False, True, 599)
-    assert not settle_done(900, 0, False, True, 375)
+    assert settle_done(900, False, True, 600)
+    assert not settle_done(900, False, True, 599)
+    assert not settle_done(900, False, True, 375)
 
 
 def test_every_unit_reported_ends_it_at_once() -> None:
-    assert settle_done(350, 0, True, True, 0)
+    assert settle_done(350, True, True, 0)
 
 
 # --- which address to dial -------------------------------------------------------------------------

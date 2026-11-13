@@ -1548,7 +1548,6 @@ class _Engine:
             now = millis()
             if settle_done(
                 (now - self.back_at) & 0xFFFFFFFF,
-                0,
                 self.all_reported(),
                 self.first_report_ms >= 0,
                 (now - self.report_at) & 0xFFFFFFFF,

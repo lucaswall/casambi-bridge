@@ -45,6 +45,7 @@ deploy: verify  ## Build origin/main in the deploy tree and restart the containe
 	@$(MAKE) --no-print-directory wait-up
 
 install-service:  ## First time: clone the deploy tree; then put .env in it and run make deploy
+	@state="$$(sed -n 's/^STATE_DIR_HOST=//p' .env)"; test -n "$$state" && install -d -m 700 "$$state"
 	test -d $(DEPLOY)/.git || git clone -q "$$(git remote get-url origin)" $(DEPLOY)
 	@test -f $(DEPLOY)/.env || echo "now: install -m 600 .env $(DEPLOY)/.env, then make deploy"
 

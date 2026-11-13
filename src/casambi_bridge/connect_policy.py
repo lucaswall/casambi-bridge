@@ -48,13 +48,10 @@ SETTLE_MAX_MS = 4000
 SETTLE_QUIET_MS = 600
 
 
-def settle_done(since_auth_ms: int, min_ms: int, all_reported: bool, any_report: bool, quiet_ms: int) -> bool:
-    """min_ms: before it only SETTLE_MAX_MS ends the settle (0: no floor). quiet_ms: since the last
-    unit-state packet."""
+def settle_done(since_auth_ms: int, all_reported: bool, any_report: bool, quiet_ms: int) -> bool:
+    """quiet_ms: since the last unit-state packet."""
     if since_auth_ms >= SETTLE_MAX_MS:
         return True
-    if since_auth_ms < min_ms:
-        return False
     return all_reported or (any_report and quiet_ms >= SETTLE_QUIET_MS)
 
 

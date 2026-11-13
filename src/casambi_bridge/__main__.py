@@ -20,7 +20,7 @@ from . import cloud, config, ha_mqtt, mesh, network_doc, web
 from .casambi_crypto import self_test
 from .casambi_model import Network
 from .cloud_schedule import CloudSchedule
-from .log import logerror, logline, open_file, uptime_ms
+from .log import logerror, logline, uptime_ms
 from .store import Store
 
 # A refused key asks the cloud at most this often (Casambi revokes keys on any password or role
@@ -192,7 +192,6 @@ class Service:
         cfg = self.cfg
         if not self.store.begin():
             return 1
-        open_file(cfg.state_dir / "casambi-bridge.log")
         self.restart_cause = self.store.take_restart_cause()
         logline(
             "boot",

@@ -1,15 +1,12 @@
-"""One line per event: to stdout, to a bounded file in the state directory, and into rings the API
-serves (`/api/log?since=N`). Faults also go to a second ring that routine lines cannot evict.
+"""One line per event: to stdout (the container's log) and into rings the API serves
+(`/api/log?since=N`). Faults also go to a second ring that routine lines cannot evict.
 Safe from any thread."""
 
 from __future__ import annotations
 
-import logging
-import logging.handlers
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
 
 LOG_LINES = 512
 ERROR_LINES = 64
@@ -87,7 +84,6 @@ _lines = LogRing(LOG_LINES)
 _faults = LogRing(ERROR_LINES)
 _errors = 0
 _started = time.monotonic()
-_file: logging.Logger | None = None
 
 
 def uptime_s() -> int:
@@ -98,28 +94,12 @@ def uptime_ms() -> int:
     return int((time.monotonic() - _started) * 1000)
 
 
-def open_file(path: Path) -> None:
-    """Also append every line to path, rotated at 2 MB, 3 files kept. Timestamps are UTC."""
-    global _file
-    handler = logging.handlers.RotatingFileHandler(path, maxBytes=2 * 1024 * 1024, backupCount=3)
-    fmt = logging.Formatter("%(asctime)s.%(msecs)03dZ %(message)s", "%Y-%m-%dT%H:%M:%S")
-    fmt.converter = time.gmtime
-    handler.setFormatter(fmt)
-    logger = logging.getLogger("casambi_bridge.file")
-    logger.propagate = False
-    logger.setLevel(logging.INFO)
-    logger.addHandler(handler)
-    _file = logger
-
-
 def _emit(fault: bool, tag: str, message: str) -> None:
     global _errors
     text = f"{tag:<7} {message}"[: LOG_LINE_LEN - 1]
     ms = uptime_ms()
     with _lock:
         print(f"[{ms // 1000:6d}.{ms % 1000:03d}] {text}", flush=True)
-        if _file is not None:
-            _file.info(("ERROR " if fault else "") + text)
         _lines.push(ms // 1000, text)
         if fault:
             _faults.push(ms // 1000, text)
