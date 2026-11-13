@@ -15,10 +15,10 @@ and dashboard on them.
 | A light per channel of a multi-channel unit (CBU-PWM4 2xDIM) | `casambi_<uuid>_ch<n>`, n from 0 | the unit's device |
 | Battery (sensor, %, diagnostic) for a unit with a battery control (Xpress) | `casambi_<uuid>_battery` | the unit's device |
 | Overheat (problem, diagnostic) for a unit with an overheat control (CBU-TED) | `casambi_<uuid>_overheat` | the unit's device |
-| A light per Casambi group, named as the group; `group` lists its member lights | `casambi_group_<group id>` | Casambi Bridge |
-| All lights, its members every light | `casambi_bridge_all` | Casambi Bridge |
+| A light per Casambi group, its device's main entity; `group` lists its member lights | `casambi_group_<group id>` | one device per group, named as the group |
+| All lights, its members every light | `casambi_bridge_all` | the network's device, named as the network |
 | An event per switch button heard (`Button <n>`) | `casambi_<uuid>_button<n>` | the switch's device |
-| A scene per Casambi scene | `casambi_scene_<scene id>` | Casambi Bridge |
+| A scene per Casambi scene | `casambi_scene_<scene id>` | the network's device |
 | Mesh link (connectivity) | `casambi_bridge_link` | Casambi Bridge |
 | Gateway signal, link drops, last reconnect, link up since, last boot, network revision, serving unit | `casambi_bridge_<key>` | Casambi Bridge |
 
@@ -111,8 +111,12 @@ says `online`. The Mesh link sensor follows `casambi/bridge/link` and shows ever
 ## First connection
 
 The first connection to a broker announces everything at once, retained: the Casambi Bridge
-device first (every unit device names it as its `via_device`), then one message per unit with its
-light or channels, its readings and the buttons heard. Home Assistant creates the entities straight
+device first (its link and diagnostics), then the network's device (All lights and the scenes,
+`casambi_network`), one per group (`casambi_group_<id>`), and one per unit with its light or
+channels, its readings and the buttons heard. The network and every unit name the bridge as their
+`via_device`, a group the network. Home Assistant names an entity after its device ("Home Bar" for
+the scene Bar of the network Home), so a group's or a single-light unit's light carries no name of
+its own and is called as its device. Home Assistant creates the entities straight
 away, and the retained messages keep them, unavailable, after the service stops. When Home
 Assistant says it restarted (`homeassistant/status` `online`) the service announces everything
 again, after a random 1 to 5 s as Home Assistant asks of a device.
@@ -159,11 +163,14 @@ often up to once a minute; `/api/status` says why the last attempt failed.
      turn MQTT on here: the entities are created under their old entity ids.
   5. Set again what the old registry entries held: names, aliases, icons, hidden flags and
      exposure on the entities, areas on the devices (entities inherit theirs), then start the
-     HomeKit bridge and have Google sync.
+     HomeKit bridge and have Google sync. Home Assistant shows an entity as its device's name
+     followed by its own, a name set by hand included, so an old name comes back on the device: a
+     unit's, a group's or the network's device renamed to it, its main light left unnamed, a
+     multi-channel unit's channels named for what tells them apart.
   6. Remove the old component's files and settings, and restart Home Assistant.
 - **Backing out**: first stop the service (`make stop`), or empty `MQTT_HOST` in the deploy tree's
   `.env` and `make deploy`, since it re-announces whenever Home Assistant restarts. Then delete
-  the Casambi Bridge device and the unit devices in Home Assistant's MQTT integration, and clear
+  the Casambi Bridge, network, group and unit devices in Home Assistant's MQTT integration, and clear
   their retained discovery on the broker: `mosquitto_pub -r -n -t homeassistant/device/<id>/config`
   for each device (an empty message removes a device and all its entities). The retained
   `casambi/...` topics clear the same way.

@@ -242,8 +242,19 @@ def _publish_discovery() -> None:
             (
                 topics.device_topic(topics.BRIDGE_ID),
                 ha.device_payload(ha.bridge_device(b), ha.bridge_cmps(n, _s.ids), b),
-            )
+            ),
+            (
+                topics.device_topic(topics.NETWORK_ID),
+                ha.device_payload(ha.network_device(n), ha.network_cmps(n, _s.ids), b),
+            ),
         ]
+        for g in range(len(n.groups)):
+            docs.append(
+                (
+                    topics.device_topic(ha.group_object_id(n, g)),
+                    ha.device_payload(ha.group_device(n, g), ha.group_cmps(n, g, _s.ids), b),
+                )
+            )
         for i, u in enumerate(n.units):
             payload = _unit_payload(i)
             if payload is not None:
@@ -500,9 +511,9 @@ def retract(fresh: Network) -> None:
         by_uid = {ha.unit_object_id(u): i for i, u in enumerate(n.units)}
         for object_id, comps, states in gone:
             topic = topics.device_topic(object_id)
-            if object_id == topics.BRIDGE_ID:
-                cmps = ha.removal(ha.bridge_cmps(n, _s.ids), comps)
-                docs.append((topic, ha.device_payload(ha.bridge_device(_s.bridge), cmps, _s.bridge)))
+            if object_id == topics.NETWORK_ID:
+                cmps = ha.removal(ha.network_cmps(n, _s.ids), comps)
+                docs.append((topic, ha.device_payload(ha.network_device(n), cmps, _s.bridge)))
             elif not comps:
                 docs.append((topic, ""))  # the whole device
             else:

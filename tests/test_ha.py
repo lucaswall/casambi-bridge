@@ -333,7 +333,7 @@ def test_group_and_all_components() -> None:
     g_house = house()
     d = ha.group_cmp(g_house, 0, {})
     assert d["p"] == "light"
-    assert d["name"] == "Hall"
+    assert d["name"] is None  # the main entity of the group's own device, named after it
     assert d["unique_id"] == "casambi_group_3"
     assert d["command_topic"] == "casambi/group/3/set"
     assert d["state_topic"] == "casambi/group/3/state"
@@ -352,12 +352,26 @@ def test_group_and_all_components() -> None:
     assert len(d["group"]) == 5  # two TEDs, both channels of the 2xDIM, the relay; not the Xpress
 
 
-def test_the_bridge_s_device_payload() -> None:
-    d = json.loads(ha.device_payload(ha.bridge_device(BRIDGE), ha.bridge_cmps(house(), {}), BRIDGE))
+def test_the_bridge_network_and_group_devices() -> None:
+    g_house = house()
+    g_house.name = "Home"
+    g_house.scenes.append(Scene(5, "Bar"))
+    d = json.loads(ha.device_payload(ha.bridge_device(BRIDGE), ha.bridge_cmps(g_house, {}), BRIDGE))
     assert d["dev"]["identifiers"] == ["casambi_bridge"]
     keys = list(d["cmps"])
-    assert keys[:1] == ["link"] and "all" in keys and "group_3" in keys and "group_7" in keys
+    assert keys[:1] == ["link"] and not [k for k in keys if k == "all" or k.startswith(("group_", "scene_"))]
     assert all("p" in c for c in d["cmps"].values())
+    # The network: All lights and the scenes, named after it as Home Assistant does ("Home Bar").
+    d = json.loads(ha.device_payload(ha.network_device(g_house), ha.network_cmps(g_house, {}), BRIDGE))
+    assert d["dev"]["identifiers"] == ["casambi_network"] and d["dev"]["name"] == "Home"
+    assert d["dev"]["via_device"] == "casambi_bridge"
+    assert list(d["cmps"]) == ["all", "scene_5"]
+    # A group: its own device, the group light its main entity.
+    d = json.loads(ha.device_payload(ha.group_device(g_house, 1), ha.group_cmps(g_house, 1, {}), BRIDGE))
+    assert d["dev"]["identifiers"] == ["casambi_group_7"] and d["dev"]["name"] == "Pumps"
+    assert d["dev"]["via_device"] == "casambi_network"
+    assert list(d["cmps"]) == ["light"] and d["cmps"]["light"]["unique_id"] == "casambi_group_7"
+    assert ha.group_object_id(g_house, 1) == "casambi_group_7"
 
 
 def test_group_states_aggregate_their_members() -> None:
@@ -410,7 +424,8 @@ def test_what_left_the_network() -> None:
         "casambi/light/2c0/state casambi/light/2c1/state\n"
         "casambi_0000000000004000800000000000000c ALL casambi/light/3/state\n"
         "casambi_0000000000004000800000000000000d ALL casambi/unit/4/state\n"
-        "casambi_bridge group_2:light,scene_2:scene casambi/group/2/state\n"
+        "casambi_network scene_2:scene -\n"
+        "casambi_group_2 ALL casambi/group/2/state\n"
     )
     assert gone_from(g_old, g_old) == ""
     marked = ha.removal({"light": {"p": "light", "x": 1}}, ["light_ch0:light"])

@@ -14,6 +14,8 @@ ALL_SET = "casambi/all/set"
 HA_STATUS = "homeassistant/status"
 DISCOVERY_PREFIX = "homeassistant"
 BRIDGE_ID = "casambi_bridge"
+# The Casambi network itself, as a device: its scenes and All lights sit on it.
+NETWORK_ID = "casambi_network"
 
 
 def light_key(device_id: int, channel: int) -> str:

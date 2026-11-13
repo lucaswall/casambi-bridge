@@ -68,6 +68,35 @@ def finish(doc: dict[str, Any]) -> str:
     return json.dumps(doc, separators=(",", ":"), ensure_ascii=False)
 
 
+def network_device(n: Network) -> dict[str, Any]:
+    """The Casambi network, named as in the app: its scenes and All lights. Home Assistant names an
+    entity after its device, so a scene reads "<network> <scene>", as casambi_bt's did."""
+    return {
+        "identifiers": [topics.NETWORK_ID],
+        "name": n.name or "Casambi network",
+        "manufacturer": "Casambi",
+        "model": "Evolution network",
+        "via_device": topics.BRIDGE_ID,
+    }
+
+
+def group_device(n: Network, group: int) -> dict[str, Any]:
+    """A Casambi group as its own device, its light the main entity: renamed in Home Assistant, the
+    light takes the name, as a unit's light takes its unit's."""
+    g = n.groups[group]
+    return {
+        "identifiers": [topics.group_uid(g.id)],
+        "name": g.name,
+        "manufacturer": "Casambi",
+        "model": "Group",
+        "via_device": topics.NETWORK_ID,
+    }
+
+
+def group_object_id(n: Network, group: int) -> str:
+    return topics.group_uid(n.groups[group].id)
+
+
 def unit_device(u: Unit, t: FixtureType | None) -> dict[str, Any]:
     """A unit's own device, named as in the Casambi app: its lights, readings and buttons sit on it."""
     dev: dict[str, Any] = {
@@ -172,7 +201,7 @@ def group_cmp(n: Network, group: int, ids: EntityIds) -> dict[str, Any]:
     state = topics.group_topic(group_id, "state")
     members = n.members(group)
     doc: dict[str, Any] = {
-        "name": n.groups[group].name if group >= 0 else "All lights",
+        "name": None if group >= 0 else "All lights",  # a group's light is its device's main entity
         "unique_id": topics.group_uid(group_id),
     }
     json_light(doc, topics.group_topic(group_id, "set"), state, group_light(n, members).dims)
@@ -324,16 +353,23 @@ def unit_cmps(n: Network, i: int, ids: EntityIds, buttons: Iterable[int] = ()) -
 
 
 def bridge_cmps(n: Network, ids: EntityIds) -> dict[str, dict[str, Any]]:
-    """The Casambi Bridge device: its link and diagnostics, All lights, the groups and the scenes."""
+    """The Casambi Bridge device: its link and diagnostics."""
     out: dict[str, dict[str, Any]] = {"link": link_cmp(ids)}
     for s in BRIDGE_SENSORS:
         out[s.key] = bridge_sensor_cmp(s, ids)
-    out["all"] = group_cmp(n, -1, ids)
-    for g in range(len(n.groups)):
-        out[f"group_{n.groups[g].id}"] = group_cmp(n, g, ids)
+    return out
+
+
+def network_cmps(n: Network, ids: EntityIds) -> dict[str, dict[str, Any]]:
+    """The network's device: All lights and the scenes."""
+    out: dict[str, dict[str, Any]] = {"all": group_cmp(n, -1, ids)}
     for sc in n.scenes:
         out[f"scene_{sc.id}"] = scene_cmp(sc, ids)
     return out
+
+
+def group_cmps(n: Network, group: int, ids: EntityIds) -> dict[str, dict[str, Any]]:
+    return {"light": group_cmp(n, group, ids)}
 
 
 def device_payload(dev: dict[str, Any], cmps: dict[str, dict[str, Any]], b: Bridge) -> str:
@@ -384,14 +420,14 @@ def each_gone(old: Network, fresh: Network) -> Iterator[tuple[str, list[str], li
         if any(k in readings for k in before) and not any(k in readings for k in after):
             states.append(topics.unit_topic(u.device_id, "state"))
         yield unit_object_id(u), ([] if not after else gone), states
-    before, after = bridge_cmps(old, {}), bridge_cmps(fresh, {})
+    before, after = network_cmps(old, {}), network_cmps(fresh, {})
     gone = [f"{k}:{c['p']}" for k, c in before.items() if k not in after]
     if gone:
-        states = []
-        for k in before:
-            if k not in after and k.startswith("group_"):
-                states.append(topics.group_topic(int(k[len("group_") :]), "state"))
-        yield topics.BRIDGE_ID, gone, states
+        yield topics.NETWORK_ID, gone, []
+    kept = {g.id for g in fresh.groups}
+    for g in old.groups:
+        if g.id not in kept:
+            yield topics.group_uid(g.id), [], [topics.group_topic(g.id, "state")]
 
 
 def set_time(doc: dict[str, Any], key: str, known: bool, unix_s: int) -> None:

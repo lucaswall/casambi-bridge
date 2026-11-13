@@ -216,15 +216,18 @@ def test_a_connection_announces_and_commands_reach_the_mesh(monkeypatch: pytest.
         assert sent[:3] == [topics.MESH, topics.LINK, topics.AVAILABILITY]
         assert all(retained for _t, _p, retained in client.published)
         configs = [t for t in sent if t.startswith("homeassistant/")]
-        # Device discovery: the bridge first (every unit names it as its via_device), then the unit.
+        # Device discovery: the bridge first (the network names it as its via_device, the groups and
+        # units the network or the bridge), then the network, its groups, and the unit.
         assert configs == [
             topics.device_topic("casambi_bridge"),
+            topics.device_topic("casambi_network"),
+            topics.device_topic("casambi_group_3"),
             topics.device_topic("casambi_00000000000040008000000000000001"),
         ]
         bridge = json.loads(next(p for t, p, _r in client.published if t == configs[0]))
-        assert (
-            len(bridge["cmps"]) == 1 + len(ha.BRIDGE_SENSORS) + 1 + 1 + 1
-        )  # link, sensors, all, group, scene
+        assert len(bridge["cmps"]) == 1 + len(ha.BRIDGE_SENSORS)  # link, sensors
+        net_doc = json.loads(next(p for t, p, _r in client.published if t == configs[1]))
+        assert len(net_doc["cmps"]) == 1 + 1  # all, scene
         for t in ("casambi/light/1/state", "casambi/group/3/state", "casambi/all/state", topics.BRIDGE_STATE):
             assert t in sent
         status = ha_mqtt.status()
