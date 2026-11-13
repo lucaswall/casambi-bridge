@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -215,8 +216,15 @@ def test_a_connection_announces_and_commands_reach_the_mesh(monkeypatch: pytest.
         assert sent[:3] == [topics.MESH, topics.LINK, topics.AVAILABILITY]
         assert all(retained for _t, _p, retained in client.published)
         configs = [t for t in sent if t.startswith("homeassistant/")]
-        assert configs[0] == topics.discovery_topic("binary_sensor", "casambi_bridge_link")
-        assert len(configs) == 1 + len(ha.BRIDGE_SENSORS) + 1 + 2 + 1  # link, sensors, scene, groups, light
+        # Device discovery: the bridge first (every unit names it as its via_device), then the unit.
+        assert configs == [
+            topics.device_topic("casambi_bridge"),
+            topics.device_topic("casambi_00000000000040008000000000000001"),
+        ]
+        bridge = json.loads(next(p for t, p, _r in client.published if t == configs[0]))
+        assert (
+            len(bridge["cmps"]) == 1 + len(ha.BRIDGE_SENSORS) + 1 + 1 + 1
+        )  # link, sensors, all, group, scene
         for t in ("casambi/light/1/state", "casambi/group/3/state", "casambi/all/state", topics.BRIDGE_STATE):
             assert t in sent
         status = ha_mqtt.status()
@@ -224,7 +232,11 @@ def test_a_connection_announces_and_commands_reach_the_mesh(monkeypatch: pytest.
         assert status["publish_age_s"] == 0
 
         client.published.clear()
+        monkeypatch.setattr(ha_mqtt, "ANNOUNCE_DELAY_MS", (60000, 60000))
         client.on_message(client, None, SimpleNamespace(topic=topics.HA_STATUS, payload=b"online"))
+        ha_mqtt.loop()
+        assert topics.AVAILABILITY not in client.topics()  # a random pause first, as Home Assistant asks
+        ha_mqtt._s.announce_wait = 0
         ha_mqtt.loop()
         assert topics.AVAILABILITY in client.topics()  # Home Assistant restarted: everything again
 
@@ -247,32 +259,55 @@ def test_a_button_s_first_press_announces_its_entity(monkeypatch: pytest.MonkeyP
     from casambi_bridge.switch_events import Event
 
     monkeypatch.setattr(ha_mqtt.mqtt, "Client", FakeClient)
+    monkeypatch.setattr(ha_mqtt, "FIRST_EVENT_DELAY_S", 0.05)
     monkeypatch.setattr(mesh, "ready", lambda: True)
     monkeypatch.setattr(mesh, "settling", lambda: False)
     monkeypatch.setattr(mesh, "stats", lambda: mesh.Stats())
     monkeypatch.setattr(mesh, "take_changed", lambda: 0)
-    ha_mqtt.begin(config("broker.example"), network())
+    saved: list[dict[str, list[int]]] = []
+    ids = {"casambi_00000000000040008000000000000001": "light.hall_ceiling"}
+    ha_mqtt.begin(config("broker.example"), network(), ids, {}, saved.append)
     client = ha_mqtt._s.client
     assert isinstance(client, FakeClient)
+    device = topics.device_topic("casambi_00000000000040008000000000000001")
     try:
         assert mesh._switch_listener is ha_mqtt._on_switch
         client.connected = True
-        uid = topics.unit_event_uid("00000000-0000-4000-8000-000000000001", "button", 0)
         ha_mqtt._on_switch(Event(1, "button", 0, "press", 0))
         ha_mqtt._on_switch(Event(1, "button", 0, "short_release", 0, held_ms=120))
-        assert client.published[0][:1] == (topics.discovery_topic("event", uid),)
-        assert client.published[0][2] is True  # discovery is retained
-        events = [(t, p, r) for t, p, r in client.published if t == "casambi/unit/1/button/1"]
-        assert [json.loads(p)["event_type"] for _t, p, _r in events] == ["press", "short_release"]
-        assert not any(r for _t, _p, r in events)  # events are not
-        assert sum(t.startswith("homeassistant/event/") for t, _p, _r in client.published) == 1
+        time.sleep(0.2)
+        doc = json.loads(next(p for t, p, _r in client.published if t == device))
+        assert doc["cmps"]["button1"]["p"] == "event"
+        assert doc["cmps"]["light"]["default_entity_id"] == "light.hall_ceiling"
+        assert saved[-1] == {"1": [0]}  # kept for the next start
+        events = [(p, r) for t, p, r in client.published if t == "casambi/unit/1/button/1"]
+        assert sorted(json.loads(p)["event_type"] for p, _r in events) == ["press_end", "press_start"]
+        assert not any(r for _p, r in events)  # events are not retained
+        assert sum(t == device for t, _p, _r in client.published) == 1  # announced once
         ha_mqtt._on_switch(Event(99, "button", 0, "press", 0))  # not a unit of this network
         assert not any("/unit/99/" in t for t, _p, _r in client.published)
-        # Announced again with the rest when Home Assistant restarts.
-        client.published.clear()
+    finally:
+        ha_mqtt.end()
+        mesh.set_switch_listener(None)
+        client.done.set()
+
+
+def test_buttons_heard_before_are_announced_at_the_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ha_mqtt.mqtt, "Client", FakeClient)
+    monkeypatch.setattr(mesh, "ready", lambda: True)
+    monkeypatch.setattr(mesh, "settling", lambda: False)
+    monkeypatch.setattr(mesh, "stats", lambda: mesh.Stats())
+    monkeypatch.setattr(mesh, "take_changed", lambda: 0)
+    ha_mqtt.begin(config("broker.example"), network(), {}, {"1": [2]})
+    client = ha_mqtt._s.client
+    assert isinstance(client, FakeClient)
+    try:
+        client.connected = True
         client.on_connect(client, None, None, SimpleNamespace(is_failure=False), None)
         ha_mqtt.loop()
-        assert topics.discovery_topic("event", uid) in client.topics()
+        device = topics.device_topic("casambi_00000000000040008000000000000001")
+        doc = json.loads(next(p for t, p, _r in client.published if t == device))
+        assert "button3" in doc["cmps"]
     finally:
         ha_mqtt.end()
         mesh.set_switch_listener(None)

@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any
 
-from . import cloud, config, fixture_health, ha_mqtt, health, mesh, network_doc, web
+from . import cloud, config, fixture_health, ha_mqtt, health, mesh, network_doc, store, web
 from .casambi_crypto import self_test
 from .casambi_model import Network
 from .casambi_protocol import MAX_TESTED_PROTOCOL
@@ -274,7 +274,16 @@ class Service:
                 faults=self.faults,
             ),
         )
-        ha_mqtt.begin(cfg, self.network)
+        ids = {k: v for k, v in self.store.load_json(store.HA_ENTITY_IDS).items() if isinstance(v, str)}
+        if ids:
+            logline("mqtt", f"{len(ids)} entities get the entity_ids of the integration they replace")
+        ha_mqtt.begin(
+            cfg,
+            self.network,
+            ids,
+            self.store.load_json(store.HA_BUTTONS),
+            lambda b: self.store.save_json(store.HA_BUTTONS, b),
+        )
         if self.network_loaded:
             mesh.begin(self.network, cfg.casambi_address, cfg.hci_dev, cfg.standby)
         threading.Thread(target=self.cloud_loop, name="cloud", daemon=True).start()

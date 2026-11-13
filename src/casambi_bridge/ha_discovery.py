@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
@@ -47,9 +47,9 @@ class Bridge:
     port: int = 80
 
 
-def origin(doc: dict[str, Any], b: Bridge) -> None:
-    """Named in Home Assistant's discovery log, so a config can be traced to the build that sent it."""
-    doc["origin"] = {"name": "casambi-bridge", "sw_version": b.build}
+def origin() -> dict[str, Any]:
+    """Named in Home Assistant's discovery log, so a config can be traced to the bridge that sent it."""
+    return {"name": "casambi-bridge"}
 
 
 def bridge_device(b: Bridge) -> dict[str, Any]:
@@ -68,16 +68,19 @@ def finish(doc: dict[str, Any]) -> str:
     return json.dumps(doc, separators=(",", ":"), ensure_ascii=False)
 
 
-def unit_device(u: Unit, t: FixtureType) -> dict[str, Any]:
-    """A unit's own device, named as in the Casambi app: its lights and readings sit on it."""
-    return {
+def unit_device(u: Unit, t: FixtureType | None) -> dict[str, Any]:
+    """A unit's own device, named as in the Casambi app: its lights, readings and buttons sit on it."""
+    dev: dict[str, Any] = {
         "identifiers": [topics.unit_uid(u.uuid, -1)],
         "name": u.name,
         "manufacturer": "Casambi",
-        "model": t.model,
-        "sw_version": u.firmware,
-        "via_device": topics.BRIDGE_ID,
     }
+    if t is not None:
+        dev["model"] = t.model
+    if u.firmware:
+        dev["sw_version"] = u.firmware
+    dev["via_device"] = topics.BRIDGE_ID
+    return dev
 
 
 def json_light(doc: dict[str, Any], set_topic: str, state: str, dims: bool) -> None:
@@ -105,9 +108,37 @@ def reading_uid(uuid: str, which: ControlType) -> str:
     return topics.unit_sensor_uid(uuid, "battery" if which == ControlType.Battery else "overheat")
 
 
-def light_config(u: Unit, t: FixtureType, channel: int, b: Bridge) -> str:
-    """One light: a whole unit (channel < 0) or one channel of a multi-channel unit, on the unit's own
-    device."""
+# --- components: one entity each, inside a device's discovery payload ---------------------------------
+#
+# Home Assistant's device discovery (2024.11): one retained message per device under
+# homeassistant/device/<id>/config, {"dev", "o", "cmps": {key: component}}, each component carrying its
+# platform as "p". `ids` maps a unique_id to the entity_id it should get when Home Assistant first
+# creates it ("default_entity_id", 2025.10): how the entities of an integration this bridge replaced
+# keep their entity_ids (docs/home-assistant.md). Only read at creation; renames made in Home Assistant
+# stand.
+
+EntityIds = Mapping[str, str]
+
+
+def _cmp(platform: str, doc: dict[str, Any], ids: EntityIds) -> dict[str, Any]:
+    doc = {"p": platform, **doc}
+    wanted = ids.get(doc.get("unique_id", ""))
+    if wanted:
+        doc["default_entity_id"] = wanted
+    return doc
+
+
+def light_uids(n: Network, members: int) -> list[str]:
+    """The unique_ids of the lights among a member mask's units, for a group light's `group`."""
+    out = []
+    for i, ch in each_light(n):
+        if members >> i & 1:
+            out.append(topics.unit_uid(n.units[i].uuid, ch))
+    return out
+
+
+def light_cmp(u: Unit, t: FixtureType, channel: int, ids: EntityIds) -> dict[str, Any]:
+    """One light: a whole unit (channel < 0), the device's main entity, or one channel of it."""
     state = topics.light_topic(u.device_id, channel, "state")
     doc: dict[str, Any] = {
         "name": None if channel < 0 else f"Channel {channel + 1}",  # None: the entity takes the device's
@@ -120,12 +151,10 @@ def light_config(u: Unit, t: FixtureType, channel: int, b: Bridge) -> str:
         channel >= 0 or light_kind(t) == LightKind.Dimmer,
     )
     availability(doc, state)
-    doc["device"] = unit_device(u, t)
-    origin(doc, b)
-    return finish(doc)
+    return _cmp("light", doc, ids)
 
 
-def scene_config(s: Scene, b: Bridge) -> str:
+def scene_cmp(s: Scene, ids: EntityIds) -> dict[str, Any]:
     doc: dict[str, Any] = {
         "name": s.name,
         "unique_id": topics.scene_uid(s.id),
@@ -133,65 +162,30 @@ def scene_config(s: Scene, b: Bridge) -> str:
         "payload_on": "ON",
     }
     availability(doc, None)
-    doc["device"] = bridge_device(b)
-    origin(doc, b)
-    return finish(doc)
+    return _cmp("scene", doc, ids)
 
 
-def group_config(n: Network, group: int, b: Bridge) -> str:
+def group_cmp(n: Network, group: int, ids: EntityIds) -> dict[str, Any]:
     """A Casambi group (an index into n.groups) or, with -1, every unit: "All lights". One operation each
-    on the mesh; they sit on the Casambi Bridge device."""
+    on the mesh; `group` names its members, so Home Assistant shows them as a group light's."""
     group_id = n.groups[group].id if group >= 0 else -1
     state = topics.group_topic(group_id, "state")
+    members = n.members(group)
     doc: dict[str, Any] = {
         "name": n.groups[group].name if group >= 0 else "All lights",
         "unique_id": topics.group_uid(group_id),
     }
-    json_light(doc, topics.group_topic(group_id, "set"), state, group_light(n, n.members(group)).dims)
+    json_light(doc, topics.group_topic(group_id, "set"), state, group_light(n, members).dims)
+    doc["group"] = light_uids(n, members)
     availability(doc, state)
-    doc["device"] = bridge_device(b)
-    origin(doc, b)
-    return finish(doc)
+    return _cmp("light", doc, ids)
 
 
-def event_config(u: Unit, t: FixtureType | None, kind: str, index: int, b: Bridge) -> str:
-    """A switch's button as an event entity on the unit's own device: Home Assistant fires event_type
-    press, short_release, long_release or release, with held_ms. Only the bridge's availability: a
-    battery switch reads offline between presses."""
-    doc: dict[str, Any] = {
-        "name": f"Button {index + 1}",
-        "unique_id": topics.unit_event_uid(u.uuid, kind, index),
-        "state_topic": topics.unit_event_topic(u.device_id, kind, index),
-        "event_types": list(BUTTON_EVENTS),
-        "device_class": "button",
-    }
-    doc["availability"] = [{"topic": topics.AVAILABILITY}]
-    doc["device"] = (
-        unit_device(u, t)
-        if t is not None
-        else {
-            "identifiers": [topics.unit_uid(u.uuid, -1)],
-            "name": u.name,
-            "manufacturer": "Casambi",
-            "via_device": topics.BRIDGE_ID,
-        }
-    )
-    origin(doc, b)
-    return finish(doc)
-
-
-def event_payload(ev: SwitchEvent) -> str:
-    doc: dict[str, Any] = {"event_type": ev.type}
-    if ev.held_ms >= 0:
-        doc["held_ms"] = ev.held_ms
-    return finish(doc)
-
-
-def reading_component(which: ControlType) -> str:
+def reading_platform(which: ControlType) -> str:
     return "sensor" if which == ControlType.Battery else "binary_sensor"
 
 
-def reading_config(u: Unit, t: FixtureType, which: ControlType, b: Bridge) -> str:
+def reading_cmp(u: Unit, t: FixtureType, which: ControlType, ids: EntityIds) -> dict[str, Any]:
     """A unit's battery or overheat control as a diagnostic on its own device, read from
     casambi/unit/<id>/state. The official app 3.21.1 reads overheat 1 as "was overheated" and 2 as "is
     overheated" and shows both as overheating, so the problem is any non-zero value, and the raw value is
@@ -215,12 +209,42 @@ def reading_config(u: Unit, t: FixtureType, which: ControlType, b: Bridge) -> st
         doc["json_attributes_topic"] = state
     doc["entity_category"] = "diagnostic"
     availability(doc, None if battery else state)
-    doc["device"] = unit_device(u, t)
-    origin(doc, b)
+    return _cmp(reading_platform(which), doc, ids)
+
+
+# Home Assistant's standard button event types (2026.8): what a press of a Casambi switch fires.
+HA_BUTTON_EVENTS = ("press_start", "press_end", "long_press_end")
+_HA_EVENT = {
+    "press": "press_start",
+    "short_release": "press_end",
+    "release": "press_end",  # its press was not heard: its length is unknown
+    "long_release": "long_press_end",
+}
+assert set(_HA_EVENT) == set(BUTTON_EVENTS)
+
+
+def event_cmp(u: Unit, kind: str, index: int, ids: EntityIds) -> dict[str, Any]:
+    """A switch's button as an event entity on the unit's own device. Only the bridge's availability: a
+    battery switch reads offline between presses."""
+    doc: dict[str, Any] = {
+        "name": f"Button {index + 1}",
+        "unique_id": topics.unit_event_uid(u.uuid, kind, index),
+        "state_topic": topics.unit_event_topic(u.device_id, kind, index),
+        "event_types": list(HA_BUTTON_EVENTS),
+        "device_class": "button",
+        "availability_topic": topics.AVAILABILITY,
+    }
+    return _cmp("event", doc, ids)
+
+
+def event_payload(ev: SwitchEvent) -> str:
+    doc: dict[str, Any] = {"event_type": _HA_EVENT[ev.type]}
+    if ev.held_ms >= 0:
+        doc["held_ms"] = ev.held_ms
     return finish(doc)
 
 
-def link_config(b: Bridge) -> str:
+def link_cmp(ids: EntityIds) -> dict[str, Any]:
     doc: dict[str, Any] = {
         "name": "Mesh link",
         "unique_id": topics.bridge_uid("link"),
@@ -229,10 +253,8 @@ def link_config(b: Bridge) -> str:
         "payload_off": "offline",
         "device_class": "connectivity",
         "availability_topic": topics.AVAILABILITY,
-        "device": bridge_device(b),
     }
-    origin(doc, b)
-    return finish(doc)
+    return _cmp("binary_sensor", doc, ids)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,7 +280,7 @@ BRIDGE_SENSORS = (
 )
 
 
-def bridge_sensor_config(s: BridgeSensor, b: Bridge) -> str:
+def bridge_sensor_cmp(s: BridgeSensor, ids: EntityIds) -> dict[str, Any]:
     doc: dict[str, Any] = {
         "name": s.name,
         "unique_id": topics.bridge_uid(s.key),
@@ -274,9 +296,102 @@ def bridge_sensor_config(s: BridgeSensor, b: Bridge) -> str:
     if s.diagnostic:
         doc["entity_category"] = "diagnostic"
     doc["availability_topic"] = topics.AVAILABILITY
-    doc["device"] = bridge_device(b)
-    origin(doc, b)
-    return finish(doc)
+    return _cmp("sensor", doc, ids)
+
+
+# --- devices ------------------------------------------------------------------------------------------
+
+
+def unit_cmps(n: Network, i: int, ids: EntityIds, buttons: Iterable[int] = ()) -> dict[str, dict[str, Any]]:
+    """Everything on units[i]'s device, by component key: its light or its channels, its readings, the
+    buttons heard. Empty for a unit with none of them."""
+    u = n.units[i]
+    t = n.type_of(u)
+    out: dict[str, dict[str, Any]] = {}
+    if t is not None:
+        kind = light_kind(t)
+        if kind == LightKind.Channels:
+            for ch in range(count_controls(t, ControlType.Dimmer)):
+                out[f"light_ch{ch}"] = light_cmp(u, t, ch, ids)
+        elif kind != LightKind.None_:
+            out["light"] = light_cmp(u, t, -1, ids)
+        for which in (ControlType.Battery, ControlType.Overheat):
+            if nth_control(t, which, 0) is not None:
+                out["battery" if which == ControlType.Battery else "overheat"] = reading_cmp(u, t, which, ids)
+    for index in sorted(set(buttons)):
+        out[f"button{index + 1}"] = event_cmp(u, "button", index, ids)
+    return out
+
+
+def bridge_cmps(n: Network, ids: EntityIds) -> dict[str, dict[str, Any]]:
+    """The Casambi Bridge device: its link and diagnostics, All lights, the groups and the scenes."""
+    out: dict[str, dict[str, Any]] = {"link": link_cmp(ids)}
+    for s in BRIDGE_SENSORS:
+        out[s.key] = bridge_sensor_cmp(s, ids)
+    out["all"] = group_cmp(n, -1, ids)
+    for g in range(len(n.groups)):
+        out[f"group_{n.groups[g].id}"] = group_cmp(n, g, ids)
+    for sc in n.scenes:
+        out[f"scene_{sc.id}"] = scene_cmp(sc, ids)
+    return out
+
+
+def device_payload(dev: dict[str, Any], cmps: dict[str, dict[str, Any]], b: Bridge) -> str:
+    return finish({"dev": dev, "o": {**origin(), "sw": b.build}, "cmps": cmps})
+
+
+def unit_object_id(u: Unit) -> str:
+    return topics.unit_uid(u.uuid, -1)
+
+
+def removal(cmps: dict[str, dict[str, Any]], gone: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """The device's components with those that left marked for removal, as device discovery asks:
+    {"p": platform} alone."""
+    out = dict(cmps)
+    for key, platform in gone_platforms(gone):
+        out[key] = {"p": platform}
+    return out
+
+
+def gone_platforms(gone: Iterable[str]) -> Iterator[tuple[str, str]]:
+    """(key, platform) from "key:platform" strings."""
+    for g in gone:
+        key, _, platform = g.partition(":")
+        yield key, platform
+
+
+def each_gone(old: Network, fresh: Network) -> Iterator[tuple[str, list[str], list[str]]]:
+    """What `old` announced that `fresh` does not have, device by device: (device object id, components
+    gone as "key:platform", state topics to clear). A device with nothing left goes whole, its list of
+    components then empty and meaning "all". Their retained discovery would otherwise keep entities
+    that look available and still take commands. Buttons are not compared: they are announced as heard."""
+    fresh_units = {unit_object_id(u): j for j, u in enumerate(fresh.units)}  # uuids in any case
+    for i, u in enumerate(old.units):
+        before = unit_cmps(old, i, {})
+        if not before:
+            continue
+        j = fresh_units.get(unit_object_id(u))
+        after = unit_cmps(fresh, j, {}) if j is not None else {}
+        gone = [f"{k}:{c['p']}" for k, c in before.items() if k not in after]
+        if not gone:
+            continue
+        states = [
+            topics.light_topic(u.device_id, -1 if k == "light" else int(k[len("light_ch") :]), "state")
+            for k in before
+            if k not in after and k.startswith("light")
+        ]
+        readings = ("battery", "overheat")
+        if any(k in readings for k in before) and not any(k in readings for k in after):
+            states.append(topics.unit_topic(u.device_id, "state"))
+        yield unit_object_id(u), ([] if not after else gone), states
+    before, after = bridge_cmps(old, {}), bridge_cmps(fresh, {})
+    gone = [f"{k}:{c['p']}" for k, c in before.items() if k not in after]
+    if gone:
+        states = []
+        for k in before:
+            if k not in after and k.startswith("group_"):
+                states.append(topics.group_topic(int(k[len("group_") :]), "state"))
+        yield topics.BRIDGE_ID, gone, states
 
 
 def set_time(doc: dict[str, Any], key: str, known: bool, unix_s: int) -> None:
@@ -379,29 +494,6 @@ def each_reading(n: Network) -> Iterator[tuple[int, ControlType]]:
             yield i, ControlType.Battery
         if nth_control(t, ControlType.Overheat, 0) is not None:
             yield i, ControlType.Overheat
-
-
-def each_gone(old: Network, fresh: Network) -> Iterator[tuple[str, str, str | None]]:
-    """What `old` announced that `fresh` does not have, by unique id, as (component, unique id, state
-    topic or None): lights (a unit that changed its number of channels among them), units' readings,
-    scenes and groups. Their retained discovery would otherwise keep entities that look available and
-    still take commands."""
-    lights = {topics.unit_uid(fresh.units[j].uuid, ch) for j, ch in each_light(fresh)}
-    for i, ch in each_light(old):
-        uid = topics.unit_uid(old.units[i].uuid, ch)
-        if uid not in lights:
-            yield "light", uid, topics.light_topic(old.units[i].device_id, ch, "state")
-    readings = {reading_uid(fresh.units[j].uuid, which) for j, which in each_reading(fresh)}
-    for i, which in each_reading(old):
-        uid = reading_uid(old.units[i].uuid, which)
-        if uid not in readings:
-            yield reading_component(which), uid, topics.unit_topic(old.units[i].device_id, "state")
-    for s in old.scenes:
-        if fresh.scene_index(s.id) < 0:
-            yield "scene", topics.scene_uid(s.id), None
-    for g in old.groups:
-        if fresh.group_index(g.id) < 0:
-            yield "light", topics.group_uid(g.id), topics.group_topic(g.id, "state")
 
 
 def light_state(u: Unit, t: FixtureType, channel: int) -> str | None:

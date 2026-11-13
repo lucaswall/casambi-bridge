@@ -124,11 +124,17 @@ def test_event_topics_and_ids_are_pinned() -> None:
 
 def test_an_event_entity_s_discovery() -> None:
     u = Unit(device_id=33, uuid="0a1b-2c", name="Switch")
-    doc = json.loads(ha.event_config(u, None, "button", 0, ha.Bridge("b1", "host")))
-    assert doc["name"] == "Button 1" and doc["device_class"] == "button"
-    assert doc["state_topic"] == "casambi/unit/33/button/1"
-    assert doc["event_types"] == ["press", "short_release", "long_release", "release"]
-    assert doc["availability"] == [{"topic": topics.AVAILABILITY}]
-    assert doc["device"]["identifiers"] == ["casambi_0a1b2c"]
-    payload = json.loads(ha.event_payload(Event(33, "button", 0, "long_release", 0, held_ms=812)))
-    assert payload == {"event_type": "long_release", "held_ms": 812}
+    d = ha.event_cmp(u, "button", 0, {})
+    assert d["p"] == "event" and d["name"] == "Button 1" and d["device_class"] == "button"
+    assert d["state_topic"] == "casambi/unit/33/button/1"
+    # Home Assistant's standard button event types (2026.8).
+    assert d["event_types"] == ["press_start", "press_end", "long_press_end"]
+    assert d["availability_topic"] == topics.AVAILABILITY
+    for ours, theirs in (
+        ("press", "press_start"),
+        ("short_release", "press_end"),
+        ("release", "press_end"),
+        ("long_release", "long_press_end"),
+    ):
+        payload = json.loads(ha.event_payload(Event(33, "button", 0, ours, 0, held_ms=812)))
+        assert payload == {"event_type": theirs, "held_ms": 812}

@@ -15,6 +15,10 @@ from .log import logerror, logline
 NETWORK = "network.json"
 RESTART = "restart.json"
 HEALTH = "health.json"
+# Home Assistant: the entity_ids it should give the entities it has yet to create, by unique_id (a
+# migration from another integration writes it; docs/home-assistant.md), and the buttons heard.
+HA_ENTITY_IDS = "ha_entity_ids.json"
+HA_BUTTONS = "ha_buttons.json"
 
 
 class Store:
@@ -80,6 +84,21 @@ class Store:
             return (self.root / NETWORK).stat().st_size
         except OSError:
             return 0
+
+    def load_json(self, name: str) -> dict[str, Any]:
+        """A small JSON object of the state directory; empty when absent or unreadable (logged)."""
+        path = self.root / name
+        if not path.exists():
+            return {}
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            logerror("store", f"{name} unreadable: {e}")
+            return {}
+        return doc if isinstance(doc, dict) else {}
+
+    def save_json(self, name: str, doc: dict[str, Any]) -> bool:
+        return self._write(name, json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode())
 
     def put_restart_cause(self, cause: str) -> None:
         self._write(RESTART, json.dumps({"cause": cause}).encode())

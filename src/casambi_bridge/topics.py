@@ -121,3 +121,8 @@ def group_uid(group_id: int) -> str:
 
 def discovery_topic(component: str, uid: str) -> str:
     return f"{DISCOVERY_PREFIX}/{component}/{uid}/config"
+
+
+def device_topic(object_id: str) -> str:
+    """A device's discovery, all its entities in one message: "homeassistant/device/casambi_bridge/config"."""
+    return f"{DISCOVERY_PREFIX}/device/{object_id}/config"

@@ -1,7 +1,11 @@
 # Home Assistant interface
 
-MQTT with discovery. The topics and unique ids are pinned by `tests/test_topics.py` and are not
-free to change: Home Assistant keys every entity, automation and dashboard on them.
+MQTT with Home Assistant's device discovery: one retained message per device,
+`homeassistant/device/<id>/config`, carrying the device and every entity on it (`cmps`, each with
+its platform as `p`). MQTT is a core integration, so nothing of this service runs inside Home
+Assistant and nothing there needs updating with it. The topics and unique ids are pinned by
+`tests/test_topics.py` and are not free to change: Home Assistant keys every entity, automation
+and dashboard on them.
 
 ## Entities
 
@@ -11,8 +15,9 @@ free to change: Home Assistant keys every entity, automation and dashboard on th
 | A light per channel of a multi-channel unit (CBU-PWM4 2xDIM) | `casambi_<uuid>_ch<n>`, n from 0 | the unit's device |
 | Battery (sensor, %, diagnostic) for a unit with a battery control (Xpress) | `casambi_<uuid>_battery` | the unit's device |
 | Overheat (problem, diagnostic) for a unit with an overheat control (CBU-TED) | `casambi_<uuid>_overheat` | the unit's device |
-| A light per Casambi group, named as the group | `casambi_group_<group id>` | Casambi Bridge |
-| All lights | `casambi_bridge_all` | Casambi Bridge |
+| A light per Casambi group, named as the group; `group` lists its member lights | `casambi_group_<group id>` | Casambi Bridge |
+| All lights, its members every light | `casambi_bridge_all` | Casambi Bridge |
+| An event per switch button heard (`Button <n>`) | `casambi_<uuid>_button<n>` | the switch's device |
 | A scene per Casambi scene | `casambi_scene_<scene id>` | Casambi Bridge |
 | Mesh link (connectivity) | `casambi_bridge_link` | Casambi Bridge |
 | Gateway signal, link drops, last reconnect, link up since, last boot, network revision, serving unit | `casambi_bridge_<key>` | Casambi Bridge |
@@ -96,26 +101,37 @@ says `online`. The Mesh link sensor follows `casambi/bridge/link` and shows ever
   unit down, timers and time-based scenes run on a wrong clock until the app connects or a Cloud
   Gateway reseeds it.
 - A changed network (new units, renamed scenes) is picked up at the daily cloud check, or with
-  "Fetch from cloud" on the page, and the service restarts by itself to load it. Just before it, the entities the new revision
-  no longer has (a removed unit, a unit reprofiled to another number of channels, a removed group,
-  a reading a unit no longer has) are removed from Home Assistant. If MQTT is down
-  at that moment they stay: delete their retained discovery topics.
+  "Fetch from cloud" on the page, and the service restarts by itself to load it. Just before it,
+  what the new revision no longer has is removed from Home Assistant: a unit's whole device when
+  nothing of it is left, otherwise each entity that left (a unit reprofiled to another number of
+  channels, a removed group or scene, a reading a unit no longer has), with device discovery's
+  `{"p": <platform>}` marker. If MQTT is down at that moment they stay: delete their retained
+  discovery topics.
 
 ## First connection
 
-The first connection to a broker announces everything at once, retained: one discovery config per
-light, per channel, per battery or overheat reading, per group and per scene, All lights, and the
-Casambi Bridge's Mesh link and sensors, under
-`homeassistant/<light|scene|sensor|binary_sensor>/<unique id>/config`. Home Assistant creates the
-entities straight away, and the retained configs keep them, unavailable, after the service stops.
+The first connection to a broker announces everything at once, retained: the Casambi Bridge
+device first (every unit device names it as its `via_device`), then one message per unit with its
+light or channels, its readings and the buttons heard. Home Assistant creates the entities straight
+away, and the retained messages keep them, unavailable, after the service stops. When Home
+Assistant says it restarted (`homeassistant/status` `online`) the service announces everything
+again, after a random 1 to 5 s as Home Assistant asks of a device.
 
 **Switches.** Each button of a Casambi wall switch or remote becomes an event entity on its unit's
-device the first time it is pressed (`Button 1`): Home Assistant subscribes to it then, so it sees
-the presses after that one. Its `event_type` is `press` when the button goes down, then
-`short_release` or `long_release` (held 500 ms or more; `held_ms` says how long), or `release` when
-the press was not heard. Under `casambi/unit/<id>/button/<n>`, not retained. A Casambi button can then drive anything Home Assistant drives; the switch still does
-what the Casambi app set it to do on the lights. The bridge announces again the ones it has heard
-this run; an entity whose unit leaves the network is removed.
+device the first time it is pressed (`Button 1`), and is kept: the state directory's
+`ha_buttons.json` lists the buttons heard, announced at every start. That first press goes out a
+second after the entity's announcement, for Home Assistant to subscribe. Its `event_type` is Home
+Assistant's standard button type: `press_start` when the button goes down, then `press_end` (a
+short press, or one whose press was not heard) or `long_press_end` (held 500 ms or more); `held_ms`
+says how long. Under `casambi/unit/<id>/button/<n>`, not retained. A Casambi button can then drive
+anything Home Assistant drives; the switch still does what the Casambi app set it to do on the
+lights. An entity whose unit leaves the network is removed.
+
+**Entity ids taken over from another integration.** Home Assistant names a new entity from its
+area, device and name; `ha_entity_ids.json` in the state directory, when present, maps a unique id
+to the entity id Home Assistant should give it instead when it first creates it
+(`default_entity_id`). A migration writes it (below); Home Assistant reads it only at creation, so
+a rename made there later stands.
 
 The broker is set in `.env` (see `.env.example`): `MQTT_HOST`, `MQTT_PORT` (1883 by default),
 `MQTT_USER` and `MQTT_PASSWORD`. A refused or unreachable broker is retried after 5 s, then ever less
@@ -123,15 +139,31 @@ often up to once a minute; `/api/status` says why the last attempt failed.
 
 - **A dry run** leaves `MQTT_HOST` empty: MQTT stays off, nothing connects, and the page still
   drives every light.
-- **Beside another integration for the same lights** (casambi_bt on another host): a whole-unit
-  light is named after its device, so its entity id comes from the Casambi unit name, with `_2`
-  added where the other integration already holds that id. Automations keep pointing at the old
-  entities. Home Assistant remembers an entity id by its unique id, so once the other integration
-  is removed, renaming the new entities to the old ids keeps the automations working, and the
-  rename survives every re-announce.
+- **Replacing another integration for the same lights** (casambi_bt): Home Assistant keeps an
+  entity's entity id, name, aliases, icon, area and voice and Google exposure in its registry entry,
+  and a device's area on the device, both tied to the integration that made them, while
+  automations, scripts, scenes, dashboards, light groups and Google's device ids refer to the
+  entity id alone. So, with a full backup first:
+  1. Read every entity and device of the old integration from the registries: each one's unique
+     id (which carries the Casambi unit's uuid, the group id or the scene id), entity id, name,
+     aliases, icon, hidden flag, area, exposure options and labels, and its device's area.
+  2. Write `ha_entity_ids.json`: this service's unique id for each of them, mapped to its old
+     entity id. A whole-unit light is `casambi_<uuid>`, a channel `casambi_<uuid>_ch<n>`, a group
+     `casambi_group_<id>`, a scene `casambi_scene_<id>`, the old network status sensor this
+     service's `casambi_bridge_link`.
+  3. Stop the HomeKit bridge, if one includes the lights: its accessory ids are keyed by
+     integration and unique id (`.storage/homekit.<entry id>.aids`, `<platform>.<domain>.<unique
+     id>`), so rename each old key to this service's (`mqtt.light.casambi_<uuid>`) for Apple Home to
+     keep the accessories, their rooms and automations.
+  4. Delete the old integration's config entry (disabling it keeps its entity ids taken), then
+     turn MQTT on here: the entities are created under their old entity ids.
+  5. Set again what the old registry entries held: names, aliases, icons, hidden flags and
+     exposure on the entities, areas on the devices (entities inherit theirs), then start the
+     HomeKit bridge and have Google sync.
+  6. Remove the old component's files and settings, and restart Home Assistant.
 - **Backing out**: first stop the service (`make stop`), or empty `MQTT_HOST` in the deploy tree's
   `.env` and `make deploy`, since it re-announces whenever Home Assistant restarts. Then delete
-  the Casambi Bridge device and the unit devices in Home Assistant's MQTT integration, which
-  clears their retained configs, and clear any left on the broker:
-  `mosquitto_pub -r -n -t homeassistant/<component>/<unique id>/config`. The retained
+  the Casambi Bridge device and the unit devices in Home Assistant's MQTT integration, and clear
+  their retained discovery on the broker: `mosquitto_pub -r -n -t homeassistant/device/<id>/config`
+  for each device (an empty message removes a device and all its entities). The retained
   `casambi/...` topics clear the same way.

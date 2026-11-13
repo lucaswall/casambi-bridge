@@ -7,9 +7,11 @@ main thread."""
 
 from __future__ import annotations
 
+import random
 import socket
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,6 +38,10 @@ KEEPALIVE_S = 30
 BRIDGE_STATE_MS = 60000
 # end() waits this long for the offline message to leave and the thread to finish.
 END_WAIT_S = 2.0
+# Before announcing again after Home Assistant's birth message, a random pause in this range.
+ANNOUNCE_DELAY_MS = (1000, 5000)
+# A button's first event waits this long after its entity is announced, for Home Assistant to subscribe.
+FIRST_EVENT_DELAY_S = 1.0
 
 _SET_TOPICS = (topics.LIGHT_SET_FILTER, topics.SCENE_SET_FILTER, topics.GROUP_SET_FILTER, topics.ALL_SET)
 
@@ -70,8 +76,13 @@ class _Session:
     last_drops: int = 0
     published: bool = False
     last_publish: int = 0
-    # Buttons and inputs heard this run, (unit id, kind, index): their event entities are announced.
-    events: dict[tuple[int, str, int], bool] = field(default_factory=dict)
+    # The entity_ids Home Assistant should give entities when it first creates them (a migration from
+    # another integration), by unique_id; and the buttons heard, by unit id, kept across restarts.
+    ids: dict[str, str] = field(default_factory=dict)
+    buttons: dict[int, set[int]] = field(default_factory=dict)
+    save_buttons: Callable[[dict[str, list[int]]], object] | None = None
+    announce_at: int = 0
+    announce_wait: int = 0
 
 
 _s = _Session()
@@ -209,75 +220,69 @@ def _publish_bridge_state() -> None:
     _s.last_drops = s.drops
 
 
+def _unit_payload(i: int, gone: list[str] | None = None) -> str | None:
+    """units[i]'s device discovery, its heard buttons included; None for a unit with no entity. The
+    caller holds mesh.model_lock."""
+    n = _s.network
+    u = n.units[i]
+    cmps = ha.unit_cmps(n, i, _s.ids, _s.buttons.get(u.device_id, ()))
+    if gone:
+        cmps = ha.removal(cmps, gone)
+    if not cmps:
+        return None
+    return ha.device_payload(ha.unit_device(u, n.type_of(u)), cmps, _s.bridge)
+
+
 def _publish_discovery() -> None:
-    """The bridge's own entities first: they create the device every light names as its via_device."""
+    """One retained device discovery per device (Home Assistant's device discovery): the bridge's
+    first, since every unit names it as its via_device."""
     b, n = _s.bridge, _s.network
-    docs = [(topics.discovery_topic("binary_sensor", topics.bridge_uid("link")), ha.link_config(b))]
-    for sensor in ha.BRIDGE_SENSORS:
-        docs.append(
-            (
-                topics.discovery_topic("sensor", topics.bridge_uid(sensor.key)),
-                ha.bridge_sensor_config(sensor, b),
-            )
-        )
     with mesh.model_lock:
-        for sc in n.scenes:
-            docs.append((topics.discovery_topic("scene", topics.scene_uid(sc.id)), ha.scene_config(sc, b)))
-        for g in range(-1, n.ngroups):
-            uid = topics.group_uid(n.groups[g].id if g >= 0 else -1)
-            docs.append((topics.discovery_topic("light", uid), ha.group_config(n, g, b)))
-        for i, ch in ha.each_light(n):
-            u = n.units[i]
-            t = n.type_of(u)
-            assert t is not None  # each_light skips a unit without its fixture type
-            docs.append(
-                (topics.discovery_topic("light", topics.unit_uid(u.uuid, ch)), ha.light_config(u, t, ch, b))
+        docs = [
+            (
+                topics.device_topic(topics.BRIDGE_ID),
+                ha.device_payload(ha.bridge_device(b), ha.bridge_cmps(n, _s.ids), b),
             )
-        for i, which in ha.each_reading(n):
-            u = n.units[i]
-            t = n.type_of(u)
-            assert t is not None
-            topic = topics.discovery_topic(ha.reading_component(which), ha.reading_uid(u.uuid, which))
-            docs.append((topic, ha.reading_config(u, t, which, b)))
-    docs += _event_docs(list(_s.events))
+        ]
+        for i, u in enumerate(n.units):
+            payload = _unit_payload(i)
+            if payload is not None:
+                docs.append((topics.device_topic(ha.unit_object_id(u)), payload))
     for topic, payload in docs:
         if not _connected():
             return
         _publish(topic, payload, True)
 
 
-def _event_docs(keys: list[tuple[int, str, int]]) -> list[tuple[str, str]]:
-    """Discovery for the switches' buttons and the inputs heard so far: (unit id, kind, index)."""
-    n, out = _s.network, []
-    with mesh.model_lock:
-        for unit, kind, index in keys:
-            i = n.unit_index(unit)
-            if i < 0:
-                continue
-            u = n.units[i]
-            out.append(
-                (
-                    topics.discovery_topic("event", topics.unit_event_uid(u.uuid, kind, index)),
-                    ha.event_config(u, n.type_of(u), kind, index, _s.bridge),
-                )
-            )
-    return out
-
-
 def _on_switch(ev: Any) -> None:
-    """On the radio thread: a button or an input of a unit of this network. The first event of each
-    announces its entity; Home Assistant subscribes to it then, so it sees the events after that."""
+    """On the radio thread: a button of a unit of this network. Its first press announces its event
+    entity on the unit's device (and is kept: announced at every start after); Home Assistant
+    subscribes to it then, so that first event goes out a second later."""
     if not _connected():
         return
-    key = (ev.unit, ev.kind, ev.index)
-    if key not in _s.events:
-        docs = _event_docs([key])
-        if not docs:
+    n = _s.network
+    with mesh.model_lock:
+        i = n.unit_index(ev.unit)
+        if i < 0:
             return
-        _s.events[key] = True
-        for topic, payload in docs:
-            _publish(topic, payload, True)
-    _publish(topics.unit_event_topic(ev.unit, ev.kind, ev.index), ha.event_payload(ev), False)
+        heard = _s.buttons.setdefault(ev.unit, set())
+        first = ev.index not in heard
+        if first:
+            heard.add(ev.index)
+            payload = _unit_payload(i)
+            topic = topics.device_topic(ha.unit_object_id(n.units[i]))
+    event_topic = topics.unit_event_topic(ev.unit, ev.kind, ev.index)
+    body = ha.event_payload(ev)
+    if not first:
+        _publish(event_topic, body, False)
+        return
+    if _s.save_buttons is not None:
+        _s.save_buttons({str(k): sorted(v) for k, v in _s.buttons.items()})
+    if payload is not None:
+        _publish(topic, payload, True)
+    timer = threading.Timer(FIRST_EVENT_DELAY_S, _publish, (event_topic, body, False))
+    timer.daemon = True
+    timer.start()
 
 
 def _publish_link() -> bool:
@@ -341,6 +346,10 @@ def _on_disconnect(_client: mqtt.Client, _userdata: Any, _flags: Any, reason: An
 def _on_message(_client: mqtt.Client, _userdata: Any, msg: mqtt.MQTTMessage) -> None:
     if msg.topic == topics.HA_STATUS:
         if msg.payload == b"online":
+            # Home Assistant restarted: everything again, after a random pause as its docs ask, so a
+            # broker full of devices does not answer all at once.
+            _s.announce_at = _millis()
+            _s.announce_wait = random.randint(*ANNOUNCE_DELAY_MS)
             _s.announce = True
         return
     c = command_for(msg.topic, bytes(msg.payload), _millis())
@@ -392,10 +401,21 @@ def _run(client: mqtt.Client) -> None:
 # ---------------------------------------------------------------- the API
 
 
-def begin(cfg: Config, network: Network) -> None:
-    """An empty MQTT_HOST leaves MQTT off: nothing connects, and every other function does nothing."""
+def begin(
+    cfg: Config,
+    network: Network,
+    ids: dict[str, str] | None = None,
+    buttons: dict[str, list[int]] | None = None,
+    save_buttons: Callable[[dict[str, list[int]]], object] | None = None,
+) -> None:
+    """An empty MQTT_HOST leaves MQTT off: nothing connects, and every other function does nothing.
+    ids: unique_id to entity_id for entities Home Assistant has yet to create; buttons: the buttons
+    heard on earlier runs, by unit id, and save_buttons to keep the list as it grows."""
     global _s
     _s = _Session(network=network)
+    _s.ids = dict(ids or {})
+    _s.buttons = {int(k): set(v) for k, v in (buttons or {}).items() if str(k).isdigit()}
+    _s.save_buttons = save_buttons
     if not cfg.mqtt_host:
         logline("mqtt", "MQTT off: MQTT_HOST is empty")
         return
@@ -424,7 +444,9 @@ def loop() -> None:
     _s.held = _s.hold.online(mesh.ready() or mesh.settling(), _millis())
     if not _s.client.is_connected():
         return
-    if _s.fresh or _s.announce:
+    if _s.announce and not _s.fresh and not elapsed(_millis(), _s.announce_at, _s.announce_wait):
+        pass  # waiting out the pause after Home Assistant's birth message
+    elif _s.fresh or _s.announce:
         if _s.announce and not _s.fresh:
             logline("mqtt", "announcing the network again")
         _s.fresh = _s.announce = False
@@ -466,27 +488,38 @@ def announce_again() -> None:
 
 
 def retract(fresh: Network) -> None:
-    """Removes from Home Assistant the entities that fresh, the revision about to load, lacks."""
+    """Removes from Home Assistant what fresh, the revision about to load, lacks: a unit's whole
+    device when nothing of it is left, otherwise each component that left (device discovery's
+    {"p": platform} marker), and their retained states."""
     if _s.client is None:
         return
+    n = _s.network
+    docs: list[tuple[str, str]] = []
     with mesh.model_lock:
-        gone = list(ha.each_gone(_s.network, fresh))
-        kept = {u.uuid for u in fresh.units}
-        for unit, kind, index in list(_s.events):
-            i = _s.network.unit_index(unit)
-            if i >= 0 and _s.network.units[i].uuid not in kept:
-                gone.append(("event", topics.unit_event_uid(_s.network.units[i].uuid, kind, index), None))
-    for component, uid, state in gone:
-        _publish(topics.discovery_topic(component, uid), "", True)
-        if state:
-            _publish(state, "", True)
+        gone = list(ha.each_gone(n, fresh))
+        by_uid = {ha.unit_object_id(u): i for i, u in enumerate(n.units)}
+        for object_id, comps, states in gone:
+            topic = topics.device_topic(object_id)
+            if object_id == topics.BRIDGE_ID:
+                cmps = ha.removal(ha.bridge_cmps(n, _s.ids), comps)
+                docs.append((topic, ha.device_payload(ha.bridge_device(_s.bridge), cmps, _s.bridge)))
+            elif not comps:
+                docs.append((topic, ""))  # the whole device
+            else:
+                payload = _unit_payload(by_uid[object_id], comps)
+                docs.append((topic, payload or ""))
+            docs += [(state, "") for state in states]
+    for topic, payload in docs:
+        _publish(topic, payload, True)
     if not gone:
         return
     if _connected():
-        logline("mqtt", f"{len(gone)} entities left the network: removed from Home Assistant")
+        logline(
+            "mqtt", f"{len(gone)} devices lost entities with the new network: removed from Home Assistant"
+        )
     else:
         logerror(
-            "mqtt", f"{len(gone)} entities left the network; MQTT is down, so they stay in Home Assistant"
+            "mqtt", f"{len(gone)} devices lost entities with the new network; MQTT is down, so they stay"
         )
 
 

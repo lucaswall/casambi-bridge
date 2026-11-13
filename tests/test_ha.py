@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from casambi_bridge import ha_discovery as ha
+from casambi_bridge import topics
 from casambi_bridge.casambi_model import (
     MAX_STATE,
     NAME_LEN,
@@ -78,102 +79,83 @@ def parsed(text: str | None) -> Any:
     return json.loads(text)
 
 
-def test_dimmer_light_config() -> None:
-    out = ha.light_config(unit(12, 'Ceiling "1"', 0, 0), ted(), -1, BRIDGE)
-    assert out
-    d = parsed(out)
-    assert d["name"] is None
-    assert '"name":null' in out
+def test_dimmer_light_component() -> None:
+    d = ha.light_cmp(unit(12, 'Ceiling "1"', 0, 0), ted(), -1, {})
+    assert d["p"] == "light"
+    assert d["name"] is None  # the device's main entity: it takes the device's name
     assert d["unique_id"] == "casambi_0123456789abcdef0123456789abcdef"
     assert d["schema"] == "json"
     assert d["command_topic"] == "casambi/light/12/set"
     assert d["state_topic"] == "casambi/light/12/state"
-    assert d["supported_color_modes"][0] == "brightness"
-    assert d["flash"] is False
-    assert d["transition"] is False
+    assert d["supported_color_modes"] == ["brightness"]
+    assert d["flash"] is False and d["transition"] is False
     assert d["availability_mode"] == "all"
-    assert len(d["availability"]) == 3
-    assert d["availability"][1]["topic"] == "casambi/bridge/mesh"
-    assert d["availability"][2]["topic"] == "casambi/light/12/state"
-    assert d["origin"]["name"] == "casambi-bridge"
-    assert d["origin"]["sw_version"] == "build"
-    assert d["device"]["name"] == 'Ceiling "1"'
-    assert d["device"]["model"] == "CBU-TED"
-    assert d["device"]["via_device"] == "casambi_bridge"
+    assert [a["topic"] for a in d["availability"]] == [
+        "casambi/bridge/availability",
+        "casambi/bridge/mesh",
+        "casambi/light/12/state",
+    ]
+    assert "default_entity_id" not in d and "device" not in d and "origin" not in d
 
 
-def test_channel_and_switch_configs() -> None:
-    out = ha.light_config(unit(3, "Strip", 0, 0), two_channel(), 1, BRIDGE)
-    assert out
-    d = parsed(out)
+def test_a_replaced_integration_s_entity_ids() -> None:
+    ids = {"casambi_0123456789abcdef0123456789abcdef": "light.kitchen_island"}
+    d = ha.light_cmp(unit(12, "Isla", 0, 0), ted(), -1, ids)
+    assert d["default_entity_id"] == "light.kitchen_island"
+
+
+def test_channel_and_switch_components() -> None:
+    d = ha.light_cmp(unit(3, "Strip", 0, 0), two_channel(), 1, {})
     assert d["name"] == "Channel 2"
     assert d["unique_id"] == "casambi_0123456789abcdef0123456789abcdef_ch1"
     assert d["command_topic"] == "casambi/light/3c1/set"
-    assert d["device"]["identifiers"][0] == "casambi_0123456789abcdef0123456789abcdef"
-    out = ha.light_config(unit(4, "Pump", 0, 0), relay(), -1, BRIDGE)
-    assert out
-    assert parsed(out)["supported_color_modes"][0] == "onoff"
+    assert ha.light_cmp(unit(4, "Pump", 0, 0), relay(), -1, {})["supported_color_modes"] == ["onoff"]
 
 
-def test_existing_configs_are_byte_identical() -> None:
-    """Home Assistant keys nothing on these bytes, but a change to them is a change to every light it has:
-    the shared helpers must leave them as they were. The device and origin fields are this service's,
-    not the firmware's; the topics and unique ids are the firmware's, unchanged."""
-    assert ha.light_config(unit(12, 'Ceiling "1"', 0, 0), ted(), -1, BRIDGE) == (
-        r"""{"name":null,"unique_id":"casambi_0123456789abcdef0123456789abcdef","schema":"json","command_topic":"casambi/light/12/set","state_topic":"casambi/light/12/state","supported_color_modes":["brightness"],"flash":false,"transition":false,"availability":[{"topic":"casambi/bridge/availability"},{"topic":"casambi/bridge/mesh"},{"topic":"casambi/light/12/state","value_template":"{{ 'online' if value_json.online else 'offline' }}"}],"availability_mode":"all","device":{"identifiers":["casambi_0123456789abcdef0123456789abcdef"],"name":"Ceiling \"1\"","manufacturer":"Casambi","model":"CBU-TED","sw_version":"12800","via_device":"casambi_bridge"},"origin":{"name":"casambi-bridge","sw_version":"build"}}"""  # noqa: E501
+def test_a_unit_s_device_payload() -> None:
+    """Home Assistant's device discovery: one message, the device and every entity on it."""
+    n = Network(units=[unit(3, 'Strip "A"', 0, 0)], types=[two_channel()])
+    n.units[0].type = 0
+    d = json.loads(
+        ha.device_payload(ha.unit_device(n.units[0], two_channel()), ha.unit_cmps(n, 0, {}, [1]), BRIDGE)
     )
-    assert ha.light_config(unit(3, "Strip", 0, 0), two_channel(), 1, BRIDGE) == (
-        r"""{"name":"Channel 2","unique_id":"casambi_0123456789abcdef0123456789abcdef_ch1","schema":"json","command_topic":"casambi/light/3c1/set","state_topic":"casambi/light/3c1/state","supported_color_modes":["brightness"],"flash":false,"transition":false,"availability":[{"topic":"casambi/bridge/availability"},{"topic":"casambi/bridge/mesh"},{"topic":"casambi/light/3c1/state","value_template":"{{ 'online' if value_json.online else 'offline' }}"}],"availability_mode":"all","device":{"identifiers":["casambi_0123456789abcdef0123456789abcdef"],"name":"Strip","manufacturer":"Casambi","model":"CBU-PWM4 2xDIM","sw_version":"12800","via_device":"casambi_bridge"},"origin":{"name":"casambi-bridge","sw_version":"build"}}"""  # noqa: E501
-    )
-    assert ha.light_config(unit(4, "Pump", 0, 0), relay(), -1, BRIDGE) == (
-        r"""{"name":null,"unique_id":"casambi_0123456789abcdef0123456789abcdef","schema":"json","command_topic":"casambi/light/4/set","state_topic":"casambi/light/4/state","supported_color_modes":["onoff"],"flash":false,"transition":false,"availability":[{"topic":"casambi/bridge/availability"},{"topic":"casambi/bridge/mesh"},{"topic":"casambi/light/4/state","value_template":"{{ 'online' if value_json.online else 'offline' }}"}],"availability_mode":"all","device":{"identifiers":["casambi_0123456789abcdef0123456789abcdef"],"name":"Pump","manufacturer":"Casambi","model":"CBU-ASD RELAY","sw_version":"12800","via_device":"casambi_bridge"},"origin":{"name":"casambi-bridge","sw_version":"build"}}"""  # noqa: E501
-    )
-    assert ha.scene_config(Scene(11, "Evening"), BRIDGE) == (
-        r"""{"name":"Evening","unique_id":"casambi_scene_11","command_topic":"casambi/scene/11/set","payload_on":"ON","availability":[{"topic":"casambi/bridge/availability"},{"topic":"casambi/bridge/mesh"}],"availability_mode":"all","device":{"identifiers":["casambi_bridge"],"name":"Casambi Bridge","manufacturer":"casambi-bridge","model":"casambi-bridge","sw_version":"build","configuration_url":"http://bridge-test:8080/"},"origin":{"name":"casambi-bridge","sw_version":"build"}}"""  # noqa: E501
-    )
+    assert d["dev"] == {
+        "identifiers": ["casambi_0123456789abcdef0123456789abcdef"],
+        "name": 'Strip "A"',
+        "manufacturer": "Casambi",
+        "model": "CBU-PWM4 2xDIM",
+        "sw_version": "12800",
+        "via_device": "casambi_bridge",
+    }
+    assert d["o"] == {"name": "casambi-bridge", "sw": "build"}
+    assert list(d["cmps"]) == ["light_ch0", "light_ch1", "button2"]
+    assert d["cmps"]["button2"]["p"] == "event"
+    assert d["cmps"]["button2"]["event_types"] == ["press_start", "press_end", "long_press_end"]
+    assert topics.device_topic("casambi_x") == "homeassistant/device/casambi_x/config"
 
 
-def test_battery_sensor_config() -> None:
+def test_battery_sensor_component() -> None:
     """The Xpress reports itself offline in every public record (casambi-bt-hass#33, #94): its battery
     must stay available regardless."""
-    out = ha.reading_config(unit(33, "Switch", 0, 0), xpress(), ControlType.Battery, BRIDGE)
-    assert out
-    d = parsed(out)
+    d = ha.reading_cmp(unit(33, "Switch", 0, 0), xpress(), ControlType.Battery, {})
+    assert d["p"] == "sensor"
     assert d["name"] == "Battery"
     assert d["unique_id"] == "casambi_0123456789abcdef0123456789abcdef_battery"
     assert d["state_topic"] == "casambi/unit/33/state"
     assert d["value_template"] == "{{ value_json.battery }}"
-    assert d["device_class"] == "battery"
-    assert d["unit_of_measurement"] == "%"
-    assert d["state_class"] == "measurement"
+    assert (d["device_class"], d["unit_of_measurement"], d["state_class"]) == ("battery", "%", "measurement")
     assert d["entity_category"] == "diagnostic"
-    assert len(d["availability"]) == 2
-    assert d["availability"][0]["topic"] == "casambi/bridge/availability"
-    assert d["availability"][1]["topic"] == "casambi/bridge/mesh"
-    assert d["availability_mode"] == "all"
-    assert d["device"]["identifiers"][0] == "casambi_0123456789abcdef0123456789abcdef"
-    assert d["device"]["name"] == "Switch"
-    assert d["device"]["model"] == "Xpress"
-    assert d["device"]["via_device"] == "casambi_bridge"
-    assert ha.reading_component(ControlType.Battery) == "sensor"
+    assert [a["topic"] for a in d["availability"]] == ["casambi/bridge/availability", "casambi/bridge/mesh"]
 
 
-def test_overheat_sensor_config() -> None:
-    out = ha.reading_config(unit(12, "Ceiling", 0, 0), ted(), ControlType.Overheat, BRIDGE)
-    assert out
-    d = parsed(out)
+def test_overheat_sensor_component() -> None:
+    d = ha.reading_cmp(unit(12, "Ceiling", 0, 0), ted(), ControlType.Overheat, {})
+    assert d["p"] == "binary_sensor"
     assert d["name"] == "Overheat"
     assert d["unique_id"] == "casambi_0123456789abcdef0123456789abcdef_overheat"
-    assert d["state_topic"] == "casambi/unit/12/state"
     assert d["json_attributes_topic"] == "casambi/unit/12/state"
-    assert d["device_class"] == "problem"
-    assert d["entity_category"] == "diagnostic"
-    assert d.get("unit_of_measurement") is None
-    assert len(d["availability"]) == 3
-    assert d["availability"][2]["topic"] == "casambi/unit/12/state"
+    assert d["device_class"] == "problem" and d["entity_category"] == "diagnostic"
     assert "value_json.online" in d["availability"][2]["value_template"]
-    assert d["device"]["name"] == "Ceiling"
-    assert ha.reading_component(ControlType.Overheat) == "binary_sensor"
 
 
 def test_unit_states_carry_the_readings_the_fixture_has() -> None:
@@ -190,51 +172,39 @@ def test_unit_states_carry_the_readings_the_fixture_has() -> None:
     assert ha.unit_state(echoed, ted()) is None
 
 
-def test_scene_link_and_sensor_configs() -> None:
-    out = ha.scene_config(Scene(11, "Evening"), BRIDGE)
-    assert out
-    d = parsed(out)
+def test_scene_link_and_sensor_components() -> None:
+    d = ha.scene_cmp(Scene(11, "Evening"), {})
+    assert d["p"] == "scene"
     assert d["unique_id"] == "casambi_scene_11"
     assert d["command_topic"] == "casambi/scene/11/set"
     assert d["payload_on"] == "ON"
     assert d["availability"][1]["topic"] == "casambi/bridge/mesh"
-    assert d["device"]["identifiers"][0] == "casambi_bridge"
-    assert d["device"]["configuration_url"] == "http://bridge-test:8080/"
+    assert ha.bridge_device(BRIDGE)["configuration_url"] == "http://bridge-test:8080/"
     assert (
         ha.bridge_device(ha.Bridge("build", "bridge-test", 80))["configuration_url"] == "http://bridge-test/"
     )
-    assert d["origin"]["name"] == "casambi-bridge"
-    out = ha.link_config(BRIDGE)
-    assert out
-    d = parsed(out)
-    assert d["device_class"] == "connectivity"
-    assert d["state_topic"] == "casambi/bridge/link"
-    assert d["origin"]["name"] == "casambi-bridge"
+    d = ha.link_cmp({})
+    assert (d["p"], d["device_class"], d["state_topic"]) == (
+        "binary_sensor",
+        "connectivity",
+        "casambi/bridge/link",
+    )
     for b in ha.BRIDGE_SENSORS:
-        out = ha.bridge_sensor_config(b, BRIDGE)
-        assert out
-        d = parsed(out)
-        assert d["state_topic"] == "casambi/bridge/state"
-        assert d["origin"]["name"] == "casambi-bridge"
+        d = ha.bridge_sensor_cmp(b, {})
+        assert d["p"] == "sensor" and d["state_topic"] == "casambi/bridge/state"
         # A point in time: a unit or a state class would make Home Assistant expect a number.
         if b.key in ("uptime", "link_since"):
             assert d["device_class"] == ("uptime" if b.key == "uptime" else "timestamp")
-            assert d.get("unit_of_measurement") is None
-            assert d.get("state_class") is None
+            assert d.get("unit_of_measurement") is None and d.get("state_class") is None
 
 
-def test_serving_unit_sensor_config() -> None:
-    serving = next((b for b in ha.BRIDGE_SENSORS if b.key == "gateway_unit"), None)
-    assert serving is not None
-    out = ha.bridge_sensor_config(serving, BRIDGE)
-    assert out
-    d = parsed(out)
+def test_serving_unit_sensor_component() -> None:
+    serving = next(b for b in ha.BRIDGE_SENSORS if b.key == "gateway_unit")
+    d = ha.bridge_sensor_cmp(serving, {})
     assert d["name"] == "Serving unit"
     assert d["unique_id"] == "casambi_bridge_gateway_unit"
     assert d["value_template"] == "{{ value_json.gateway_unit }}"
     assert d["entity_category"] == "diagnostic"
-    assert d.get("unit_of_measurement") is None
-    assert d.get("state_class") is None
 
 
 def test_bridge_state_says_null_for_what_is_unknown() -> None:
@@ -359,35 +329,35 @@ def house() -> Network:
     return n
 
 
-def test_group_and_all_configs() -> None:
+def test_group_and_all_components() -> None:
     g_house = house()
-    out = ha.group_config(g_house, 0, BRIDGE)
-    assert out
-    d = parsed(out)
+    d = ha.group_cmp(g_house, 0, {})
+    assert d["p"] == "light"
     assert d["name"] == "Hall"
     assert d["unique_id"] == "casambi_group_3"
-    assert d["schema"] == "json"
     assert d["command_topic"] == "casambi/group/3/set"
     assert d["state_topic"] == "casambi/group/3/state"
-    assert d["supported_color_modes"][0] == "brightness"
-    assert d["flash"] is False
-    assert d["transition"] is False
-    assert len(d["availability"]) == 3
-    assert d["availability"][1]["topic"] == "casambi/bridge/mesh"
+    assert d["supported_color_modes"] == ["brightness"]
     assert d["availability"][2]["topic"] == "casambi/group/3/state"
-    assert d["availability_mode"] == "all"
-    assert d["device"]["identifiers"][0] == "casambi_bridge"
-    out = ha.group_config(g_house, 1, BRIDGE)
-    assert parsed(out)["supported_color_modes"][0] == "onoff"  # a relay and a switch
-    out = ha.group_config(g_house, -1, BRIDGE)
-    assert out
-    d = parsed(out)
+    # Its members, as Home Assistant shows a group light's: the two TEDs' lights.
+    assert d["group"] == [
+        "casambi_00000000000040008000000000000001",
+        "casambi_00000000000040008000000000000002",
+    ]
+    assert ha.group_cmp(g_house, 1, {})["supported_color_modes"] == ["onoff"]  # a relay and a switch
+    d = ha.group_cmp(g_house, -1, {})
     assert d["name"] == "All lights"
     assert d["unique_id"] == "casambi_bridge_all"
     assert d["command_topic"] == "casambi/all/set"
-    assert d["state_topic"] == "casambi/all/state"
-    assert d["availability"][2]["topic"] == "casambi/all/state"
-    assert d["supported_color_modes"][0] == "brightness"
+    assert len(d["group"]) == 5  # two TEDs, both channels of the 2xDIM, the relay; not the Xpress
+
+
+def test_the_bridge_s_device_payload() -> None:
+    d = json.loads(ha.device_payload(ha.bridge_device(BRIDGE), ha.bridge_cmps(house(), {}), BRIDGE))
+    assert d["dev"]["identifiers"] == ["casambi_bridge"]
+    keys = list(d["cmps"])
+    assert keys[:1] == ["link"] and "all" in keys and "group_3" in keys and "group_7" in keys
+    assert all("p" in c for c in d["cmps"].values())
 
 
 def test_group_states_aggregate_their_members() -> None:
@@ -418,7 +388,8 @@ def test_group_states_aggregate_their_members() -> None:
 
 def gone_from(old: Network, fresh: Network) -> str:
     return "".join(
-        f"{component} {uid} {state or '-'}\n" for component, uid, state in ha.each_gone(old, fresh)
+        f"{oid} {','.join(gone) or 'ALL'} {' '.join(states) or '-'}\n"
+        for oid, gone, states in ha.each_gone(old, fresh)
     )
 
 
@@ -435,11 +406,12 @@ def test_what_left_the_network() -> None:
     g_fresh.scenes.append(Scene(1, "Kept"))
     g_fresh.groups.append(Group(1, "Kept", 1))
     assert gone_from(g_old, g_fresh) == (
-        "light casambi_0000000000004000800000000000000b_ch0 casambi/light/2c0/state\n"
-        "light casambi_0000000000004000800000000000000b_ch1 casambi/light/2c1/state\n"
-        "light casambi_0000000000004000800000000000000c casambi/light/3/state\n"
-        "sensor casambi_0000000000004000800000000000000d_battery casambi/unit/4/state\n"
-        "scene casambi_scene_2 -\n"
-        "light casambi_group_2 casambi/group/2/state\n"
+        "casambi_0000000000004000800000000000000b light_ch0:light,light_ch1:light "
+        "casambi/light/2c0/state casambi/light/2c1/state\n"
+        "casambi_0000000000004000800000000000000c ALL casambi/light/3/state\n"
+        "casambi_0000000000004000800000000000000d ALL casambi/unit/4/state\n"
+        "casambi_bridge group_2:light,scene_2:scene casambi/group/2/state\n"
     )
     assert gone_from(g_old, g_old) == ""
+    marked = ha.removal({"light": {"p": "light", "x": 1}}, ["light_ch0:light"])
+    assert marked == {"light": {"p": "light", "x": 1}, "light_ch0": {"p": "light"}}
