@@ -16,6 +16,8 @@ import pytest
 from casambi_bridge.api_routes import API_ROUTES
 from casambi_bridge.openapi import OPENAPI_JSON
 
+DOWN_S = {0: 0}  # what the service reports as down_s; tests set it
+
 WEB_PY = Path(__file__).resolve().parents[1] / "src" / "casambi_bridge" / "web.py"
 
 
@@ -183,6 +185,7 @@ def server() -> Iterator[int]:
         facts=lambda: web.BootFacts(p256_ok=True, network_loaded=True, address_ok=True, network_current=True),
         restart_cause=lambda: None,
         started_at=0.0,
+        down_s=lambda: DOWN_S[0],
     )
     cfg = Config(
         casambi_address="00:00:5e:00:53:01",
@@ -252,6 +255,7 @@ def test_health_is_cheap_and_always_200(port: int, radio: Radio, monkeypatch: py
         "ok": True,
         "phase": "idle",
         "ready": False,
+        "down_s": 0,
         "uptime_s": health["uptime_s"],
         "network": True,
         "build": "test",
@@ -263,6 +267,16 @@ def test_health_is_cheap_and_always_200(port: int, radio: Radio, monkeypatch: py
     monkeypatch.setattr(radio.mesh, "stats", broken)
     status, health = get(port, "/api/health")
     assert status == 200 and health["phase"] is None
+
+
+def test_health_answers_503_past_the_callers_threshold(port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(DOWN_S, 0, 900)
+    status, health = get(port, "/api/health")
+    assert status == 200 and health["ok"] and health["down_s"] == 900
+    assert get(port, "/api/health?max_down_s=900")[0] == 200
+    status, health = get(port, "/api/health?max_down_s=899")
+    assert status == 503 and health["ok"] is False and health["down_s"] == 900
+    assert get(port, "/api/health?max_down_s=soon")[0] == 400
 
 
 def test_status_has_every_part_and_the_service_as_device(port: int) -> None:

@@ -37,7 +37,7 @@ its own machine-readable description:
 
 | Endpoint | What it gives |
 |----------|---------------|
-| `GET /api/health` | `{ok, phase, ready, uptime_s, network, build}`: cheap liveness for the host's health monitor. Always 200 while the server runs; `network` says a network is loaded, `phase` is `link.phase` |
+| `GET /api/health` | `{ok, phase, ready, down_s, uptime_s, network, build}` for the host's health monitor. `down_s` is how long the service has gone without a ready session, counted across restarts (a crash loop keeps counting), 0 while ready. 200 while the server runs; with `?max_down_s=N` it answers 503 (and `ok: false`) once `down_s` is above N, so a monitor sees the session's absence, not only the process. `network` says a network is loaded, `phase` is `link.phase` |
 | `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `answerers[]` (other devices that answered an active survey), `network`, `lights[]`, `groups[]`, `scenes[]`, `device` (the service) |
 | `GET /api/units` | `{units: [...]}`: every unit, light or not, with raw state bytes, flags, priority (`priority_name`), condition (`con`, `condition`, `problem`), active scene (`sid`), battery, overheat, report age |
 | `GET /api/network` | The network's structure: units with their fixture, kind, channels and control layout; groups with their members; scenes. Never its keys or its id |

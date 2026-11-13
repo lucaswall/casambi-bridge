@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from . import mesh
+from . import health, mesh
 from .api_routes import API_ROUTES
 from .casambi_model import (
     MAX_STATE,
@@ -108,6 +108,8 @@ class Hooks:
     restart_cause: Callable[[], str | None]  # what ended the previous run on purpose; None otherwise
     started_at: float  # time.time() when the service started
     mqtt: Callable[[], MqttState] | None = None  # None while MQTT is disabled
+    # Seconds without a ready session, across restarts (health.py); 0 while ready.
+    down_s: Callable[[], int] | None = None
 
 
 @dataclass
@@ -785,6 +787,9 @@ def send_openapi(req: _Request) -> _Reply:
 
 
 def send_health(req: _Request) -> _Reply:
+    max_down = _arg_int(req, "max_down_s", 0, 10**9) if "max_down_s" in req.args else None
+    if "max_down_s" in req.args and max_down is None:
+        return reply_json(400, False, None, "max_down_s must be a number of seconds")
     phase: str | None = None
     ready = False
     try:
@@ -792,16 +797,20 @@ def send_health(req: _Request) -> _Reply:
         phase, ready = mesh.phase_name(s.phase), s.phase == mesh.Phase.Ready
     except Exception:
         pass  # liveness answers 200 whatever the radio thread is doing
-    return _json(
-        {
-            "ok": True,
-            "phase": phase,
-            "ready": ready,
-            "uptime_s": uptime_s(),
-            "network": _hook().facts().network_loaded,
-            "build": _cfg.build,
-        }
-    )
+    hook = _hook()
+    down = hook.down_s() if hook.down_s is not None else None
+    ok = down is None or health.healthy(down, max_down)
+    body = {
+        "ok": ok,
+        "phase": phase,
+        "ready": ready,
+        "down_s": down,
+        "uptime_s": uptime_s(),
+        "network": hook.facts().network_loaded,
+        "build": _cfg.build,
+    }
+    # 503 only when the caller set a threshold and the session has been down longer.
+    return _json(body) if ok else _json(body, 503)
 
 
 def send_status(req: _Request) -> _Reply:

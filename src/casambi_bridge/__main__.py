@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any
 
-from . import cloud, config, ha_mqtt, mesh, network_doc, web
+from . import cloud, config, ha_mqtt, health, mesh, network_doc, web
 from .casambi_crypto import self_test
 from .casambi_model import Network
 from .cloud_schedule import CloudSchedule
@@ -52,6 +52,7 @@ class Service:
         self.stop = threading.Event()
         self.restart_asked: str | None = None
         self.started_at = time.time()
+        self.health = health.Record(since=self.started_at)
 
     # ---------------------------------------------------------------- the network
 
@@ -87,6 +88,13 @@ class Service:
 
     def refresh_network(self) -> None:
         self.cloud_asked.set()
+
+    def down_s(self) -> int:
+        return health.down_s(self.health, mesh.ready(), time.time())
+
+    def note_health(self) -> None:
+        if health.note(self.health, mesh.ready(), time.time()):
+            self.store.save_health(self.health)
 
     def ask_restart(self) -> str:
         self.restart_asked = "asked for over the web API"
@@ -186,6 +194,7 @@ class Service:
         if mesh.started():
             mesh.pause()
             mesh.wait_paused(HANG_UP_WAIT_S)
+        self.note_health()
         ha_mqtt.end()
 
     def run(self) -> int:
@@ -193,6 +202,7 @@ class Service:
         if not self.store.begin():
             return 1
         self.restart_cause = self.store.take_restart_cause()
+        self.health = self.store.load_health(time.time())
         logline(
             "boot",
             f"casambi-bridge {cfg.build}, Python {platform.python_version()}, pid {os.getpid()}"
@@ -232,6 +242,7 @@ class Service:
                 facts=self.facts,
                 started_at=self.started_at,
                 mqtt=self.mqtt_state if cfg.mqtt_enabled else None,
+                down_s=self.down_s,
             ),
         )
         ha_mqtt.begin(cfg, self.network)
@@ -247,6 +258,7 @@ class Service:
         signal.signal(signal.SIGINT, on_signal)
 
         while not self.stop.wait(0.5):
+            self.note_health()
             self.refresh_on_refusal()
             if self.restart_asked is not None:
                 time.sleep(RESTART_DELAY_S)

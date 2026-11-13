@@ -9,10 +9,12 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .health import Record
 from .log import logerror, logline
 
 NETWORK = "network.json"
 RESTART = "restart.json"
+HEALTH = "health.json"
 
 
 class Store:
@@ -80,6 +82,23 @@ class Store:
 
     def put_restart_cause(self, cause: str) -> None:
         self._write(RESTART, json.dumps({"cause": cause}).encode())
+
+    def load_health(self, now: float) -> Record:
+        """The record of the last ready session; a new one starting now when there is none."""
+        try:
+            d = json.loads((self.root / HEALTH).read_text(encoding="utf-8"))
+            ready_at = d.get("ready_at")
+            return Record(
+                since=float(d["since"]),
+                ready_at=float(ready_at) if ready_at is not None else None,
+            )
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            r = Record(since=now)
+            self.save_health(r)
+            return r
+
+    def save_health(self, r: Record) -> None:
+        self._write(HEALTH, json.dumps({"since": r.since, "ready_at": r.ready_at}).encode())
 
     def take_restart_cause(self) -> str:
         """Why the last run ended, once; "" when it did not say (a crash, a host reboot, a stop)."""

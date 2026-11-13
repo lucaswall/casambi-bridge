@@ -173,11 +173,27 @@ OPENAPI: Schema = {
         "/api/health": {
             "get": {
                 "summary": (
-                    "Cheap liveness for the host's health monitor: 200 whenever the service answers, "
-                    "with the link's phase, whether it is ready, the uptime, whether a network is "
-                    "loaded, and the build"
+                    "For the host's health monitor: the link's phase, whether it is ready, how long "
+                    "the service has gone without a ready session across restarts (down_s), the "
+                    "uptime, whether a network is loaded, and the build. 200, or 503 when max_down_s "
+                    "is given and down_s exceeds it"
                 ),
-                "responses": {"200": _json("Alive", _ref("schemas", "Health"))},
+                "parameters": [
+                    {
+                        "name": "max_down_s",
+                        "in": "query",
+                        "required": False,
+                        "description": "the caller's threshold: answer 503 when down_s is above it",
+                        "schema": {"type": "integer", "minimum": 0},
+                    }
+                ],
+                "responses": {
+                    "200": _json(
+                        "Alive, and within the threshold if one was given", _ref("schemas", "Health")
+                    ),
+                    "400": _json("max_down_s is not a number", _ERROR),
+                    "503": _json("No ready session for longer than max_down_s", _ref("schemas", "Health")),
+                },
             }
         },
         "/api/status": {
@@ -460,9 +476,16 @@ OPENAPI: Schema = {
             "Health": {
                 "type": "object",
                 "properties": {
-                    "ok": {"type": "boolean", "enum": [True]},
+                    "ok": {"type": "boolean", "description": "False only with a 503"},
                     "phase": {"type": "string", "description": "link.phase"},
                     "ready": {"type": "boolean", "description": "Commands go out now"},
+                    "down_s": {
+                        "type": "integer",
+                        "description": (
+                            "Seconds without a ready session, counted across restarts from the last "
+                            "ready moment (or the first start); 0 while ready"
+                        ),
+                    },
                     "uptime_s": {"type": "integer"},
                     "network": {"type": "boolean", "description": "A network is loaded"},
                     "build": {"type": "string"},
