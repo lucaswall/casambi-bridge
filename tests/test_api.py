@@ -531,3 +531,16 @@ def test_a_second_probe_while_one_waits_is_409(port: int, monkeypatch: pytest.Mo
     monkeypatch.setattr(mesh, "probe", lambda p: (0, "a probe is already waiting"))
     status, _headers, body = call(port, "POST", "/api/probe?address=00:00:5E:00:53:01")
     assert status == 409
+
+
+def test_a_command_with_no_network_is_a_503_with_its_ticket(
+    port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from casambi_bridge import mesh
+
+    monkeypatch.setattr(mesh, "started", lambda: False)
+    monkeypatch.setattr(mesh, "submit", lambda c: (False, 8))
+    for path in ("/api/light?id=200&state=on", "/api/group?id=99&state=off", "/api/scene?id=77"):
+        status, _headers, body = call(port, "POST", path)
+        reply = json.loads(body)
+        assert status == 503 and reply["ticket"] == 8, path

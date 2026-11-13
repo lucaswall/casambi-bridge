@@ -18,3 +18,9 @@ def test_a_port_out_of_range_is_refused_by_name(name: str, value: str) -> None:
 def test_the_defaults() -> None:
     cfg = config.from_env(BASE)
     assert (cfg.http_port, cfg.mqtt_port) == (8097, 1883)
+
+
+def test_a_privileged_page_port_is_refused() -> None:
+    # The container holds no CAP_NET_BIND_SERVICE.
+    with pytest.raises(ValueError, match="HTTP_PORT"):
+        config.from_env({**BASE, "HTTP_PORT": "80"})

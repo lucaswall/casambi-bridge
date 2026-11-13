@@ -66,14 +66,17 @@ mode=tree
 case "${1:-}" in
   --messages)
     mode=messages
-    messages=$(git log --format='%B' "${2:?a revision range}") || exit 2
+    # Not merges: their messages are git's own, and a pull request's test merge names two commits.
+    messages=$(git log --no-merges --format='%B' "${2:?a revision range}") || exit 2
     ;;
   --message-file)
     mode=messages
-    # git's own comment lines are not part of the message.
-    messages=$(grep -v '^#' "${2:?a message file}")
+    # As git will store it: nothing from `commit -v`'s scissors line on, no comment lines.
+    messages=$(awk '/^# -+ >8 -+$/ { exit } !/^#/' "${2:?a message file}")
     ;;
 esac
+# Commit ids are git's own (revert, cherry-pick -x): a 40-hex id is not a key.
+messages=$(printf '%s\n' "${messages:-}" | sed -E 's/(^|[^0-9a-fA-F])[0-9a-f]{40}([^0-9a-fA-F]|$)/\1<COMMIT>\2/g')
 
 if [ "$mode" = messages ]; then
   # Everything a message could carry: no path rules, every pattern.

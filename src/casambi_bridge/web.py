@@ -975,11 +975,13 @@ def light(req: _Request) -> _Reply:
     state = req.args.get("state", "")
     if state not in ("on", "off"):
         return reply_json(400, False, None, "state must be on or off")
-    # Checked here so the reply can say so: the radio thread would discard it after the page had said sent.
-    with mesh.model_lock:
-        takes = is_light(_net(), uid, ch)
-    if not takes:
-        return reply_json(404, False, None, "that unit is not a light")
+    # Checked here so the reply can say so: the radio thread would discard it after the page had said
+    # sent. With no network loaded there is nothing to check against: the command is refused (503).
+    if mesh.started():
+        with mesh.model_lock:
+            takes = is_light(_net(), uid, ch)
+        if not takes:
+            return reply_json(404, False, None, "that unit is not a light")
     return _submit(
         Command(
             kind=Command.Kind.Light,
@@ -1004,7 +1006,7 @@ def group(req: _Request) -> _Reply:
     state = req.args.get("state", "")
     if state not in ("on", "off"):
         return reply_json(400, False, None, "state must be on or off")
-    if not every:
+    if not every and mesh.started():
         with mesh.model_lock:
             known = _net().group_index(gid) >= 0
         if not known:
@@ -1027,10 +1029,11 @@ def scene(req: _Request) -> _Reply:
     sid = _arg_int(req, "id", 0, 255)
     if sid is None:
         return reply_json(400, False, None, "id 0-255, please")
-    with mesh.model_lock:
-        known = _net().scene_index(sid) >= 0
-    if not known:
-        return reply_json(404, False, None, "no such scene")
+    if mesh.started():
+        with mesh.model_lock:
+            known = _net().scene_index(sid) >= 0
+        if not known:
+            return reply_json(404, False, None, "no such scene")
     return _submit(
         Command(kind=Command.Kind.Scene, source=Command.Source.Web, id=sid, channel=-1, at_ms=_millis())
     )

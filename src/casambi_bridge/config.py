@@ -56,7 +56,8 @@ def from_env(env: dict[str, str] | None = None) -> Config:
         casambi_address=address.lower(),
         casambi_password=password,
         hci_dev=number("HCI_DEV", 0, 0, 0xFFFF),
-        http_port=number("HTTP_PORT", 8097, 1, 65535),
+        # Not below 1024: the container holds no CAP_NET_BIND_SERVICE.
+        http_port=number("HTTP_PORT", 8097, 1024, 65535),
         http_bind=e.get("HTTP_BIND", "0.0.0.0").strip() or "0.0.0.0",
         http_extra_hosts=extra,
         mqtt_host=e.get("MQTT_HOST", "").strip(),

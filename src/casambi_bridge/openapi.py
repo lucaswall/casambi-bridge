@@ -441,8 +441,7 @@ OPENAPI: Schema = {
             "Bad": _json("A parameter is missing or out of range", _ERROR),
             "Unknown": _json("No such light, group or scene in this network", _ERROR),
             "Refused": _json(
-                "Not taken: no network is loaded yet, or 64 commands already wait for the radio thread. "
-                "The ticket is real; its outcome is refused.",
+                "Not taken: no network is loaded yet. The ticket is real; its outcome is refused.",
                 _ERROR,
             ),
             "CrossOrigin": _json("A browser POST whose Origin is not this host", _ERROR),

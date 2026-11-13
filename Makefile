@@ -47,12 +47,13 @@ deploy: verify  ## Build the verified commit in the deploy tree and restart the 
 	@state="$(call envval,STATE_DIR_HOST,$(DEPLOY)/.env)"; \
 		test -n "$$state" || { echo "STATE_DIR_HOST is not set in $(DEPLOY)/.env"; exit 1; }; \
 		install -d -m 700 "$$state"
-	@# The tree moves back if the build fails, so it always names what is running.
+	@# A failed build or start puts the previous commit back up (its layers are cached), so the tree
+	@# always names what is running.
 	@sha=$$(git rev-parse HEAD); prev=$$(git -C $(DEPLOY) rev-parse HEAD); \
-		git -C $(DEPLOY) fetch -q origin && git -C $(DEPLOY) reset -q --hard "$$sha" \
-		&& (cd $(DEPLOY) && CASAMBI_BUILD=$$(git rev-parse --short HEAD) docker compose up -d --build --quiet-pull) \
-		|| { git -C $(DEPLOY) reset -q --hard "$$prev"; \
-		     echo "DEPLOY FAILED: the deploy tree is back at $$(git -C $(DEPLOY) rev-parse --short HEAD)"; exit 1; }
+		up() { cd $(DEPLOY) && CASAMBI_BUILD=$$(git rev-parse --short HEAD) docker compose up -d --build --quiet-pull; }; \
+		git -C $(DEPLOY) fetch -q origin && git -C $(DEPLOY) reset -q --hard "$$sha" && (up) \
+		|| { git -C $(DEPLOY) reset -q --hard "$$prev"; (up); \
+		     echo "DEPLOY FAILED: back at $$(git -C $(DEPLOY) rev-parse --short HEAD)"; exit 1; }
 	@# Each build leaves the image it replaced dangling; this project's alone are removed.
 	docker image prune -f --filter label=org.opencontainers.image.title=casambi-bridge >/dev/null
 	@$(MAKE) --no-print-directory wait-up

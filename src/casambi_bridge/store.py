@@ -97,8 +97,8 @@ class Store:
                 since=float(d["since"]) + gap,
                 ready_at=float(ready_at) + gap if ready_at is not None else None,
             )
-            if gap:
-                self.save_health(r)
+            if stopped_at is not None:
+                self.save_health(r)  # used once: a later crash counts from here
             return r
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             r = Record(since=now)

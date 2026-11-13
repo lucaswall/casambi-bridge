@@ -61,3 +61,15 @@ def test_a_crash_keeps_the_outage(tmp_path: Path) -> None:
     assert st.begin()
     st.save_health(Record(since=1000.0, ready_at=5000.0))
     assert down_s(st.load_health(8000.0), False, 8000.0) == 3000
+
+
+def test_a_stop_mark_is_used_once_even_with_the_clock_behind(tmp_path: Path) -> None:
+    import json
+
+    from casambi_bridge.store import Store
+
+    st = Store(tmp_path)
+    assert st.begin()
+    st.save_health(Record(since=1000.0, ready_at=5000.0), stopped_at=9000.0)
+    st.load_health(8000.0)  # booted with the clock behind the stop
+    assert "stopped_at" not in json.loads((tmp_path / "health.json").read_text())

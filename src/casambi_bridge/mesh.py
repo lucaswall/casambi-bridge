@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import dataclasses
 import enum
-import queue
 import struct
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -352,8 +352,13 @@ RETRY_MS = 500
 # A write is answered in tens of ms. One unanswered this long ends the session rather than going
 # again: a second request while the first can still be answered pairs answers with the wrong writes.
 WRITE_TIMEOUT_S = 10.0
-HANDOFF_COMMANDS = 64
-EARLY_STATES = 8  # unit-state packets kept while waiting for the authentication answer  # taken from the web and MQTT threads, not yet by the radio thread
+# Commands from the web and MQTT threads not yet taken by the radio thread, which takes none while
+# it connects or hangs up. Past this the oldest goes, as the pending queue does: a newer command for
+# the same light replaces an older one anyway.
+HANDOFF_COMMANDS = 256
+# Packets kept while waiting for the authentication answer: a gateway may send unit states (and
+# anything else) first. Read once the answer has proved the gateway.
+EARLY_PACKETS = 64
 SLOW_WRITE_MS = 300
 SLOW_CONFIRM_MS = 500  # ten times the 54 ms a field echo took (casambi-bt-hass#41)
 FRAME_LINES = 16
@@ -422,7 +427,8 @@ class _Engine:
         self.confirm = Confirmations()
         self.journal_lock = _journal_lock
         self.journal = _journal
-        self.cmd_queue: queue.Queue[Command] = queue.Queue(maxsize=HANDOFF_COMMANDS)
+        self.handoff_lock = threading.Lock()
+        self.handoff: deque[Command] = deque()
         self.touch = [0] * max(1, len(network.units))
         self.scene_seq = 0
         self.copies = CopyFilter()
@@ -598,10 +604,10 @@ class _Engine:
 
     def absorb_commands(self) -> None:
         while True:
-            try:
-                c = self.cmd_queue.get_nowait()
-            except queue.Empty:
-                break
+            with self.handoff_lock:
+                if not self.handoff:
+                    break
+                c = self.handoff.popleft()
             self.take(c)
         # An outage must not leave a ticket held for as long as it lasts.
         if not self.ready_flag and not self.settling_flag:
@@ -1113,14 +1119,17 @@ class _Engine:
         assert got is not None
         at, rx = got
         body = self.open_answer(rx)
-        # The app reads a 06 here as unit state, never as the answer: kept for after the answer.
+        # The app reads a 06 here as unit state, never as the answer. Whatever verifies and is not
+        # the answer is kept and read after it, once the answer has proved the gateway.
         early: list[tuple[int, bytes]] = []
-        while body is not None and body[:1] == bytes((Packet.UnitState,)) and len(early) < EARLY_STATES:
+        while body is not None and body[:1] != b"\x05" and len(early) < EARLY_PACKETS:
             early.append((at, rx))
             got = self.wait_rx()
             if got is None:
                 self.fail_after_reply(
-                    "no answer", "the gateway sent unit states but no authentication answer"
+                    "no answer",
+                    f"no authentication answer after {len(early)} other packets (first type "
+                    f"{(self.open_answer(early[0][1]) or b'')[:1].hex() or '--'})",
                 )
             assert got is not None
             at, rx = got
@@ -1199,16 +1208,17 @@ class _Engine:
         return decrypt_and_verify(self.key, incoming_nonce(self.nonce, rx[:4]), rx)
 
     def take_early(self, early: list[tuple[int, bytes]]) -> None:
-        """Unit states that came before the authentication answer, read as the session's first:
-        their counters are below the answer's, so the replay check starts below them."""
+        """Packets that came before the authentication answer, read as the session's first: their
+        counters are below the answer's, so the replay check starts below them (at -1 for a first
+        counter of 0, never a wrap to the top that would refuse every packet after)."""
         answer_counter, answer_at = self.in_counter, self.valid_at
-        self.in_counter = (struct.unpack_from("<I", early[0][1])[0] - 1) & 0xFFFFFFFF
+        self.in_counter = struct.unpack_from("<I", early[0][1])[0] - 1
         self.valid_at = early[0][0]
         for at, rx in early:
             self.handle(at, rx)
         self.in_counter = max(self.in_counter, answer_counter)
         self.valid_at = answer_at
-        logline("mesh", f"{len(early)} unit-state packets came before the authentication answer")
+        logline("mesh", f"{len(early)} packets came before the authentication answer")
 
     # ------------------------------------------------------------------ operations
 
@@ -2136,17 +2146,17 @@ def submit(c: Command) -> tuple[bool, int]:
         _journal.received(c, c.at_ms)
     e = _e
     if e is None:
-        why = "no network loaded yet"
-    else:
-        try:
-            e.cmd_queue.put_nowait(c)
-            return True, c.ticket
-        except queue.Full:
-            why = f"{HANDOFF_COMMANDS} commands already wait for the radio thread"
-    with _journal_lock:
-        _journal.finish(c.ticket, Outcome.Refused, millis())
-    logerror("mesh", f"command {c.ticket} refused: {why}")
-    return False, c.ticket
+        with _journal_lock:
+            _journal.finish(c.ticket, Outcome.Refused, millis())
+        logerror("mesh", f"command {c.ticket} refused: no network loaded yet")
+        return False, c.ticket
+    with e.handoff_lock:
+        gone = e.handoff.popleft() if len(e.handoff) >= HANDOFF_COMMANDS else None
+        e.handoff.append(c)
+    if gone is not None:
+        with _journal_lock:
+            _journal.finish(gone.ticket, Outcome.Overflow, millis())
+    return True, c.ticket
 
 
 def command(ticket: int) -> JournalEntry | None:

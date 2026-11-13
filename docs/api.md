@@ -130,8 +130,7 @@ and the units' first reports are being read, 4 s at most). The other actions rep
 `"ticket": null` (`POST /api/radio`: 200). A refusal is `{"ok": false, "ticket": null, "error":
 "..."}` with 400 (bad parameter), 403 (another origin), 404 (no such light, group, scene or
 ticket), 409 (a probe is already waiting) or 503 (no network is loaded yet, so the radio has not
-started; or, for a command, 64 commands already wait for the radio thread). A light, group or
-scene command's 503 carries its ticket, which reads `refused`.
+started). A light, group or scene command's 503 carries its ticket, which reads `refused`.
 
 ### Does a unit hear the adapter?
 
@@ -204,10 +203,10 @@ echo "$r" | jq '{outcome, latency_ms, tracked, reached, error}'
 | `superseded` | yes | Replaced before it was written by a newer command for the same light, or by a group or All command covering it |
 | `replaced` | yes | Written, then a newer command took over the units it was still waiting for; `reached` counts the ones that had shown it |
 | `expired` | yes | Held for 15 s without the link coming back (judged within a few seconds of that, the adapter missing included) |
-| `overflow` | yes | Pushed out of a full queue, or, for a single light, out of the full confirmation table |
+| `overflow` | yes | Pushed out of a full queue (256 waiting for the radio thread, or the held queue), or, for a single light, out of the full confirmation table |
 | `session_ended` | yes | Written, but the session ended before the reports |
 | `invalid` | yes | Named nothing this network has |
-| `refused` | yes | Never taken: no network is loaded yet, or 64 commands already wait for the radio thread |
+| `refused` | yes | Never taken: no network is loaded yet |
 
 Only `confirmed` and `already` mean the light was seen in that state. `children` also counts the
 on/off-only lights a group switches off one by one, whatever the group's outcome. Home

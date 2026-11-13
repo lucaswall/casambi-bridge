@@ -61,7 +61,7 @@ class Gateway:
         )
         self.x, self.y = pub[1:33], pub[33:65]
         self.network_key = network_key
-        self.counter = 0
+        self.counter = -1  # the first packet is numbered 0
 
     def first(self) -> bytes:
         return bytes((0x01, 10, 5)) + (247).to_bytes(2, "big") + bytes(2) + NONCE
@@ -163,10 +163,46 @@ def test_unit_states_before_the_answer_wait_for_it_and_are_kept() -> None:
     e = engine_against(lambda ours, key, gw: [b"\x06", b"\x05\x03" + gw.proof(ours, key)])
     assert e.handshake() == mesh.End.Failed
     assert e.stats_copy().auth_proof == 1
-    assert e.in_counter == 2
+    assert e.in_counter == 1
 
 
 def test_unit_states_and_never_an_answer_fail() -> None:
     e = engine_against(lambda ours, key, gw: [b"\x06"])
     with pytest.raises(mesh._Fail):
         e.handshake()
+
+
+def test_a_first_packet_numbered_0_does_not_deafen_the_session() -> None:
+    gw_box: dict[str, Any] = {}
+
+    def answers(ours: bytes, key: bytes, gw: Any) -> list[bytes]:
+        gw_box.update(gw=gw, key=key)
+        return [b"\x06", b"\x05\x03" + gw.proof(ours, key)]
+
+    e = engine_against(answers)
+    e.handshake()
+    gw, key = gw_box["gw"], gw_box["key"]
+    e.handle(mesh.millis(), gw.sealed(key, b"\x06"))  # the session's next packet, counter 2
+    assert e.stats_copy().bad_packets == 0
+
+
+def test_other_packets_before_the_answer_are_kept_not_fatal() -> None:
+    e = engine_against(lambda ours, key, gw: [b"\x09\x00\x00", b"\xff", b"\x05\x03" + gw.proof(ours, key)])
+    assert e.handshake() == mesh.End.Failed
+    assert e.stats_copy().auth_proof == 1
+
+
+def test_a_full_handoff_drops_the_oldest_not_the_newest(monkeypatch: pytest.MonkeyPatch) -> None:
+    e = engine_against(lambda ours, key, gw: [])
+    monkeypatch.setattr(mesh, "_e", e)
+    monkeypatch.setattr(mesh, "HANDOFF_COMMANDS", 4)  # small enough for the journal to show it
+    tickets = []
+    for i in range(mesh.HANDOFF_COMMANDS + 2):
+        c = Command(kind=Command.Kind.All, source=Command.Source.Mqtt, id=0, channel=-1, at_ms=i)
+        taken, t = mesh.submit(c)
+        assert taken
+        tickets.append(t)
+    assert len(e.handoff) == mesh.HANDOFF_COMMANDS
+    assert [x.ticket for x in e.handoff][-1] == tickets[-1]
+    first = mesh.command(tickets[0])
+    assert first is not None and first.outcome == Outcome.Overflow
