@@ -1,0 +1,30 @@
+name: ci
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      # First, so a failing lint or test cannot skip it.
+      - name: RULE 0 — no site-specific values in the tree
+        run: tools/check_secrets.sh
+      # The page's script otherwise only ever runs in a browser.
+      - name: Page script parses
+        run: |
+          awk '/<script>/{f=1;next} /<\/script>/{f=0} f' src/casambi_bridge/page.html > "$RUNNER_TEMP/page.js"
+          node --check "$RUNNER_TEMP/page.js"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests tools
+      - run: ruff format --check src tests tools
+      - run: mypy
+      - run: pytest -q
+      # The image the host runs, built from the tree exactly as cloned.
+      - run: docker build -t casambi-bridge:ci .

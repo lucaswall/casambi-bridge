@@ -1,0 +1,2164 @@
+"""The Bluetooth session with the Casambi network, in its own thread: scanning, connecting, the
+handshake and every packet after it.
+
+The model (the Network passed to begin) is shared with the web server and MQTT. The radio thread
+writes unit states into it; anything else reading it holds model_lock.
+
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import enum
+import queue
+import struct
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+from .advert_table import AdvSlot, note_rssi, slot_for
+from .casambi_crypto import (
+    HEADER_LEN,
+    MAC_LEN,
+    auth_digest,
+    decrypt_and_verify,
+    encrypt_then_mac,
+    exchange,
+    gateway_proof,
+    incoming_nonce,
+    outgoing_nonce,
+    transport_key,
+)
+from .casambi_model import (
+    MAX_STATE,
+    Action,
+    ControlType,
+    Expect,
+    LightKind,
+    Network,
+    apply_sent_state,
+    count_controls,
+    expect_of,
+    is_light,
+    light_kind,
+    plan_group,
+    plan_light,
+    plan_scene,
+    reached,
+)
+from .casambi_protocol import (
+    AUTH_ANSWER_LEN,
+    AUTH_CHAR_UUID,
+    GATEWAY_PROOF_AT,
+    SERVICE_UUID,
+    AuthAnswer,
+    KexForm,
+    Packet,
+    TargetKind,
+    UnitReport,
+    access_name,
+    auth_answer,
+    auth_packet,
+    data_packet,
+    is_casambi,
+    is_key_exchange_ack,
+    key_exchange_response,
+    network_id_from,
+    next_origin,
+    operation,
+    parse_advert,
+    parse_device_pubkey,
+    parse_first_response,
+    parse_unit_states,
+)
+from .command_journal import JOURNAL_ENTRIES, CommandJournal, JournalEntry, Outcome
+from .command_queue import Command, Gone, PendingCommands
+from .confirm import CONFIRM_MS, Confirmations, Sent, Settled, Track, fallback_members, is_group, track
+from .connect_policy import (
+    COOL_MS,
+    STABLE_MS,
+    Attempt,
+    Choice,
+    End,
+    LinkPolicy,
+    NodePolicy,
+    UnitSet,
+    Via,
+    Why,
+    backs_off,
+    current,
+    reason_text,
+    settle_done,
+)
+from .hci import (
+    CONN_FAILED_TO_ESTABLISH,
+    AdvReport,
+    ConnParams,
+    Hci,
+    HciError,
+    Link,
+    LinkLost,
+    format_address,
+    parse_address,
+    reason_name,
+)
+from .invocation import (
+    BUTTON_EVENT_OP,
+    BUTTON_TARGET,
+    INPUT_TARGET,
+    NOTIFY_INPUT_OP,
+    CopyFilter,
+    Frame,
+    is_client_frame,
+    parse_invocations,
+)
+from .log import logerror, logline, uptime_ms
+from .timing import elapsed
+
+
+class Phase(enum.IntEnum):
+    Idle = 0
+    Scanning = 1
+    Connecting = 2
+    Handshake = 3
+    Settling = 4
+    Ready = 5
+    Backoff = 6
+    Paused = 7
+
+
+_PHASE_NAMES = {
+    Phase.Idle: "idle",
+    Phase.Scanning: "scanning",
+    Phase.Connecting: "connecting",
+    Phase.Handshake: "handshake",
+    Phase.Settling: "reading the state burst",
+    Phase.Ready: "ready",
+    Phase.Backoff: "waiting to retry",
+    Phase.Paused: "paused",
+}
+
+
+def phase_name(p: Phase) -> str:
+    return _PHASE_NAMES[p]
+
+
+@dataclass
+class ParamRequest:
+    """The gateway's last connection parameter request, in Bluetooth units (1.25 ms, events, 10 ms)."""
+
+    interval_min: int = 0
+    interval_max: int = 0
+    latency: int = 0
+    timeout: int = 0
+
+
+@dataclass
+class Stats:
+    phase: Phase = Phase.Idle
+    attempts: int = 0
+    sessions: int = 0
+    drops: int = 0
+    drops_timeout: int = 0  # by reason: 0x08 supervision timeout
+    drops_closed: int = 0  # 0x13 the gateway ended it
+    drops_desync: int = 0  # packets failing their MAC
+    drops_other: int = 0
+    failures: int = 0  # attempts that never reached ready
+    gateway_rssi: int = 0  # the network address's last advertisement, 0 before one is heard
+    link_rssi: int = 0  # the live connection, 0 while down
+    settled_rssi: int = 0  # the link's after the last state burst, 0 unmeasured
+    gateway_unit: int = -1  # the unit serving the session, from the handshake; -1 unknown
+    via_unit: int = -2  # the attempt's target: a unit's own address, -1 the network's, -2 none
+    via_address: str = ""
+    via_reason: str = ""
+    via_advert_rssi: int = 0
+    network_failures: int = 0  # attempts in a row through the network address that failed
+    id_is_address: bool = True
+    auth_bytes: int = -1
+    auth_code: int = -1
+    auth_role: int = -1
+    auth_proof: int = -1  # 1 matched, 0 did not, -1 none
+    node_bytes: int = 0  # the last first read's length; then its fields, never its nonce
+    node_version: int = 0
+    node_mtu: int = 0
+    node_flags: int = 0
+    kex_form: KexForm = KexForm.App
+    kex_locked: bool = False
+    burst_units: int = -1
+    burst_online: int = 0
+    burst_first_ms: int = -1
+    burst_ms: int = 0
+    session_ms: int = 0
+    valid_rx_age_ms: int = 0
+    longest_gap_ms: int = 0
+    longest_session_ms: int = 0
+    last_reconnect_ms: int = 0
+    interval_us: int = 0
+    supervision_ms: int = 0
+    mtu: int = 0
+    packets_in: int = 0
+    packets_out: int = 0
+    bad_packets: int = 0
+    last_write_ms: int = 0
+    max_write_ms: int = 0
+    switch_packets: int = 0
+    switch_frames: int = 0
+    switch_copies: int = 0
+    client_frames: int = 0
+    config_bytes: int = -1
+    config_head: int = 0
+    confirm: Any = None  # confirm.ConfirmCounts once a session has run
+    param_requests: int = 0
+    last_request: ParamRequest = field(default_factory=ParamRequest)
+    surveying: bool = False
+    active_survey: bool = False
+    scan_responses_units: int = 0
+    scan_responses_other: int = 0
+    pending: int = 0
+    pending_dropped: int = 0
+    last_failure: str = ""
+    last_disconnect: str = ""
+
+
+@dataclass
+class Advertiser:
+    address: str
+    rssi: int  # smoothed
+    unit: int  # -1: the network's payload, or none heard from the network's address
+    len: int  # its manufacturer data after the company id
+    protocol: int
+    network: bool  # at the network's own address
+    connectable: bool
+    candidate: bool  # the next choice may dial it
+    distrusted: bool
+    cooling_ms: int  # left of its cool-down, 0 none
+    age_ms: int
+    scan_responses: int  # in the last survey, when it was active
+
+
+MAX_ADVERTISERS = 64
+
+
+@dataclass
+class Probe:
+    """A link-layer test: dial one address with these parameters, note whether the link formed and
+    held, hang up. Bluetooth units: intervals 1.25 ms, timeout 10 ms, scan 0.625 ms."""
+
+    addr: str = ""  # as people read it, most significant byte first
+    type: int = 0  # 0 public, 1 random
+    interval_min: int = 24
+    interval_max: int = 40
+    latency: int = 0
+    timeout: int = 400
+    scan_interval: int = 96
+    scan_window: int = 48
+    hold_ms: int = 3000
+    repeat: int = 1  # 1-50
+
+
+@dataclass
+class ProbeResult:
+    id: int = 0  # 0: none asked for since start
+    running: bool = False
+    done: bool = False
+    asked: Probe = field(default_factory=Probe)
+    address: str = ""
+    connected: bool = False
+    held: bool = False
+    error: int = 0  # the HCI status when it did not connect, else the disconnect reason if it dropped
+    ms: int = 0
+    interval: int = 0
+    latency: int = 0
+    timeout: int = 0
+    tries: int = 0
+    links: int = 0
+    outcomes: str = ""  # one letter a dial: L linked, x never established (0x3e), t timed out, ? other
+
+
+@dataclass
+class Answerer:
+    """A device outside the network that answered a scan request in the last active survey."""
+
+    address: str
+    type: int  # 0 public, 1 random
+    rssi: int
+    answers: int
+    company: int  # -1 none
+    name: str
+
+
+MAX_ANSWERERS = 12
+
+
+@dataclass
+class Radio:
+    sessions: bool = True  # off: the session up ends and only probes run
+
+
+@dataclass
+class Adapter:
+    dev: int = 0
+    address: str = ""
+    hci_version: int = 0
+    manufacturer: int = 0
+    acl_mtu: int = 0
+    acl_buffers: int = 0
+    hci_errors: int = 0  # socket or command failures that reopened the adapter
+
+
+@dataclass
+class Settings:
+    """What this build asks of the link, for the debug document."""
+
+    interval_min_ms: float = 0
+    interval_max_ms: float = 0
+    supervision_ms: int = 0
+    mtu: int = 0
+    scan_ms: int = 0
+    survey_ms: int = 0
+    connect_timeout_ms: int = 0
+    step_timeout_ms: int = 0
+    backoff_max_ms: int = 0
+
+
+model_lock = threading.RLock()
+
+# --- what this build asks of the link ---------------------------------------------------------
+SCAN_MS = 6000
+CHOOSE_SCAN_MS = 2000  # long enough for each unit to advertise twice
+SCAN_INTERVAL = 96  # 60 ms, and a window as long: nothing else shares this adapter
+SCAN_WINDOW = 96
+SURVEY_MS = 10000
+SURVEY_INTERVAL = 160  # 100 ms with a 30 ms window: beside a live link
+SURVEY_WINDOW = 48
+CONNECT_TIMEOUT_MS = 8000
+STEP_TIMEOUT_MS = 10000
+INTERVAL_MIN = 24  # 30 ms
+INTERVAL_MAX = 32  # 40 ms
+LATENCY = 0
+SUPERVISION = 400  # 4 s
+MTU = 247
+# The official Android app redials about 1 s after any failure, with no limit (docs/protocol.md).
+BACKOFF_MS = (0, 1000, 1000, 2000, 5000, 10000, 15000)
+RESCAN_AFTER = 3  # failures in a row before an attempt scans first
+RSSI_EVERY_MS = 10000
+TRIES = 3  # writes and first reads, 0.5 s apart, as casambi-bt's send()
+RETRY_MS = 500
+SLOW_WRITE_MS = 300
+SLOW_CONFIRM_MS = 500  # ten times the 54 ms a field echo took (casambi-bt-hass#41)
+FRAME_LINES = 16
+FRAME_WINDOW_MS = 10000
+DESYNC_AFTER = 8  # packets in a row failing their MAC: the keys no longer match
+NODE_LOG_LINES = 5
+LOOP_STUCK_MS = 120000
+NO_UNIT = -2
+
+CHAR_UUID_LE = bytes(reversed(uuid.UUID(AUTH_CHAR_UUID).bytes))  # ATT carries UUIDs little-endian
+
+
+def millis() -> int:
+    return uptime_ms() & 0xFFFFFFFF
+
+
+def form_name(f: KexForm) -> str:
+    return "app form" if f == KexForm.App else "casambi-bt form"
+
+
+def form_bytes(f: KexForm) -> str:
+    return "the app's form (67 bytes)" if f == KexForm.App else "casambi-bt's form (66 bytes)"
+
+
+class _Fail(Exception):
+    """An attempt ended; the text is already logged and recorded."""
+
+
+class _Engine:
+    def __init__(self, network: Network, address: str) -> None:
+        self.net = network
+        self.address = address.lower()
+        self.hci = Hci(0)
+        self.stats_lock = threading.Lock()
+        self.s = Stats()
+        self.adv: list[AdvSlot] = [AdvSlot() for _ in range(MAX_ADVERTISERS)]
+        self.answer_slots: dict[str, Answerer] = {}
+        self.net_id = bytes.fromhex(self.address.replace(":", ""))  # as advertisements carry it
+        self.id_news = False
+        self.id_logged = False
+        self.nodes = NodePolicy()
+        self.policy = LinkPolicy()
+        self.pending = PendingCommands()
+        self.confirm = Confirmations()
+        self.journal_lock = threading.Lock()
+        self.journal = CommandJournal()
+        self.tickets = 0
+        self.cmd_queue: queue.SimpleQueue[Command] = queue.SimpleQueue()
+        self.touch = [0] * max(1, len(network.units))
+        self.scene_seq = 0
+        self.copies = CopyFilter()
+        self.changed = 0
+        self.heartbeat = millis()
+        # Requests from other threads.
+        self.pause_flag = threading.Event()
+        self.reconnect_flag = threading.Event()
+        self.survey_flag = threading.Event()
+        self.survey_active = False
+        self.probe_waiting = threading.Event()
+        self.refresh = False
+        self.sessions_on = True
+        self.probe_res = ProbeResult()
+        self.probe_ids = 0
+        self.ready_flag = False
+        self.settling_flag = False
+        # The attempt in progress.
+        self.link: Link | None = None
+        self.vh = 0  # the Casambi characteristic's value handle
+        self.write_with_response = True
+        self.nonce = b""
+        self.key = b""
+        self.out_counter = 0
+        self.in_counter = 0
+        self.origin = 1
+        self.reply_written = False
+        self.never_linked = False
+        self.kex_why = ""
+        self.why = ""
+        self.via_unit = NO_UNIT
+        self.timed_out = False
+        self.lasting = False
+        self.failures_in_row = 0
+        self.bad_in_row = 0
+        self.back_at = 0
+        self.reported = 0
+        self.first_report_ms = -1
+        self.report_at = 0
+        self.burst_ms_ = 0
+        self.last_burst = -1
+        self.ready_since = 0
+        self.valid_at = 0
+        self.dropped_at = 0
+        self.was_dropped = False
+        self.last_rssi = 0
+        self.scanned = False
+        self.surveying = False
+        self.survey_until = 0
+        self.survey_asks = False
+        self.logged_mac = self.logged_config = self.logged_client = self.logged_stream = False
+        self.logged_replay = False
+        self.node_log_lines = 0
+        self.frame_lines = 0
+        self.frame_window_at = 0
+        self.frames_unlogged = 0
+        self.logged_requests = 0
+        self.logged_dropped = 0
+        self.hci_errors = 0
+        self.adapter_info = Adapter()
+        lights = UnitSet()
+        for u in network.units:
+            if is_light(network, u.device_id, -1):
+                lights.add(u.device_id)
+        self.nodes.set_lights(lights)
+        self.pending.observe(self.on_pending_gone)
+        self.confirm.observe(self.on_settled)
+        self.thread = threading.Thread(target=self.run, name="mesh", daemon=True)
+
+    # ------------------------------------------------------------------ bookkeeping
+
+    def set_phase(self, p: Phase) -> None:
+        with self.stats_lock:
+            self.s.phase = p
+
+    def fail(self, text: str) -> None:
+        if self.reply_written and not self.policy.locked():
+            text += f" ({form_name(self.policy.form())})"
+        self.why = text
+        if self.via_unit >= 0:
+            full = f"via unit {self.via_unit}'s own address: {text}"
+        elif self.via_unit == -1:
+            full = f"via the network address: {text}"
+        else:
+            full = text
+        with self.stats_lock:
+            self.s.last_failure = full
+            self.s.failures += 1
+        logerror("mesh", f"attempt failed: {full}")
+        raise _Fail(full)
+
+    def fail_after_reply(self, why: str, what: str) -> None:
+        self.kex_why = "link dropped" if self.link is not None and self.link.lost else why
+        self.fail(what)
+
+    def beat(self) -> None:
+        self.heartbeat = millis()
+
+    def next_ticket(self) -> int:
+        with self.journal_lock:
+            self.tickets = (self.tickets + 1) & 0xFFFFFFFF or 1
+            return self.tickets
+
+    def journal_finish(self, ticket: int, o: Outcome) -> None:
+        with self.journal_lock:
+            self.journal.finish(ticket, o, millis())
+
+    def on_pending_gone(self, c: Command, why: Gone) -> None:
+        o = {Gone.Superseded: Outcome.Superseded, Gone.Expired: Outcome.Expired}.get(why, Outcome.Overflow)
+        self.journal_finish(c.ticket, o)
+
+    @staticmethod
+    def reached_of(s: Sent) -> int:
+        gone = bin(s.expect | s.replaced).count("1")
+        return max(0, s.tracked - gone)
+
+    def on_settled(self, s: Sent, how: Settled, latency: int) -> None:
+        with self.journal_lock:
+            if how == Settled.Confirmed:
+                self.journal.confirmed(s.cmd.ticket, millis(), latency)
+            else:
+                self.journal.replaced(s.cmd.ticket, millis(), self.reached_of(s))
+
+    # ------------------------------------------------------------------ commands in
+
+    def take(self, c: Command) -> None:
+        net = self.net
+        named = 0
+        if c.kind == Command.Kind.All:
+            named = net.members(-1)
+        elif c.kind == Command.Kind.Group:
+            g = net.group_index(c.id)
+            if g >= 0:
+                named = net.members(g)
+        elif c.kind == Command.Kind.Light:
+            i = net.unit_index(c.id)
+            if i >= 0:
+                named = 1 << i
+
+        def names(uid: int) -> bool:
+            i = net.unit_index(uid)
+            return i >= 0 and bool(named >> i & 1)
+
+        seq = self.pending.push(c, names)
+        if c.kind == Command.Kind.Scene:
+            self.scene_seq = seq
+        for i in range(len(net.units)):
+            if named >> i & 1:
+                self.touch[i] = seq
+
+    def take_for_unit(self, index: int, group: Command) -> int:
+        """What Home Assistant would have sent units[index] for a group command: one per channel."""
+        net = self.net
+        t = net.type_of(net.units[index])
+        if t is None:
+            return 0
+        channels = count_controls(t, ControlType.Dimmer) if light_kind(t) == LightKind.Channels else 0
+        n = 0
+        for ch in range(0 if channels else -1, channels):
+            c = dataclasses.replace(
+                group,
+                kind=Command.Kind.Light,
+                id=net.units[index].device_id,
+                parent=group.ticket,
+                source=Command.Source.Fallback,
+                channel=ch,
+                ticket=self.next_ticket(),
+            )
+            with self.journal_lock:
+                self.journal.received(c, c.at_ms)
+            self.take(c)
+            n += 1
+        return n
+
+    def absorb_commands(self) -> None:
+        while True:
+            try:
+                c = self.cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+            self.take(c)
+        # An outage must not leave a ticket held for as long as it lasts.
+        if not self.ready_flag and not self.settling_flag:
+            self.pending.prune(millis())
+        dropped = self.pending.dropped()
+        with self.stats_lock:
+            self.s.pending = self.pending.count()
+            self.s.pending_dropped = dropped
+        if dropped != self.logged_dropped:
+            logerror("mesh", f"{dropped - self.logged_dropped} held commands expired or were pushed out")
+            self.logged_dropped = dropped
+
+    def interrupted(self) -> bool:
+        return self.pause_flag.is_set() or self.reconnect_flag.is_set() or self.probe_waiting.is_set()
+
+    def idle(self, ms: int) -> None:
+        """Waits, keeping the radio, the command queue and the stop requests alive."""
+        end = time.monotonic() + ms / 1000
+        while time.monotonic() < end and not self.interrupted():
+            self.beat()
+            self.absorb_commands()
+            if self.hci.sock is not None:
+                self.hci.pump(0.05)
+            else:
+                time.sleep(0.05)
+
+    # ------------------------------------------------------------------ advertisements
+
+    def on_adv(self, r: AdvReport) -> None:
+        exact = r.address == self.address
+        md = r.manufacturer_data()
+        now = millis()
+        if r.scan_response and self.survey_asks:
+            self.note_answer(r, exact, md)
+        if not exact and not is_casambi(md):
+            return
+        with self.stats_lock:
+            nid = network_id_from(md)
+            # From the configured address only: another device can repeat the payload (casambi-bt-hass#53).
+            if exact and nid is not None and nid != self.net_id:
+                self.net_id = nid
+                self.s.id_is_address = nid == bytes.fromhex(self.address.replace(":", ""))
+                self.id_news = True
+            info = parse_advert(md, self.net_id)
+            if info is None and not exact:
+                return
+            slot = slot_for(self.adv, r.address, now)
+            if slot is None:
+                return
+            if r.scan_response:
+                slot.seen = now
+                return
+            note_rssi(slot, r.rssi, now)
+            slot.addr = parse_address(r.address)
+            slot.addr_type = r.address_type
+            slot.unit = info.unit if info is not None else -1
+            slot.len = info.len if info is not None else 0
+            slot.protocol = info.protocol if info is not None else 0
+            slot.network = exact
+            slot.connectable = r.connectable
+            if exact:
+                self.s.gateway_rssi = r.rssi
+
+    def note_answer(self, r: AdvReport, exact: bool, md: bytes) -> None:
+        with self.stats_lock:
+            for slot in self.adv:
+                if slot.used and slot.text == r.address:
+                    slot.scan_responses += 1
+                    self.s.scan_responses_units += 1
+                    return
+            self.s.scan_responses_other += 1
+            a = self.answer_slots.get(r.address)
+            if a is None:
+                if len(self.answer_slots) >= MAX_ANSWERERS:
+                    return
+                a = Answerer(r.address, r.address_type, r.rssi, 0, -1, "")
+                self.answer_slots[r.address] = a
+            a.answers += 1
+            a.rssi = r.rssi
+            if len(md) >= 2:
+                a.company = md[0] | md[1] << 8
+            name = r.local_name()
+            if name:
+                a.name = name[:23]
+
+    def ask_for_answers(self, active: bool) -> None:
+        self.survey_asks = active
+        with self.stats_lock:
+            self.s.active_survey = active
+            if not active:
+                return
+            self.s.scan_responses_units = 0
+            self.s.scan_responses_other = 0
+            for slot in self.adv:
+                slot.scan_responses = 0
+            self.answer_slots.clear()
+
+    def log_answers(self) -> None:
+        if not self.survey_asks:
+            return
+        self.survey_asks = False
+        connectable = answered = others = 0
+        who = []
+        with self.stats_lock:
+            for a in self.adv:
+                if not a.used:
+                    continue
+                if not a.connectable:
+                    others += 1
+                    continue
+                connectable += 1
+                if a.scan_responses:
+                    answered += 1
+                    who.append(f"network({a.rssi} dBm)" if a.network else f"{a.unit}({a.rssi} dBm)")
+            units, other = self.s.scan_responses_units, self.s.scan_responses_other
+        logline(
+            "mesh",
+            f"scan requests: {answered} of {connectable} connectable network advertisers answered ({units} answers; "
+            f"{others} not connectable); other devices {other} answers",
+        )
+        if who:
+            logline("mesh", "answered: " + " ".join(who))
+
+    def note_network_id(self) -> None:
+        with self.stats_lock:
+            news = self.id_news and not self.s.id_is_address
+            self.id_news = False
+            nid = self.net_id
+        if not news or self.id_logged:
+            return
+        self.id_logged = True
+        logline(
+            "mesh",
+            f"the network advertises id {nid.hex(':')}, not its address: units matched on the advertised id",
+        )
+
+    def scan(self, full: bool, active: bool) -> None:
+        """full: listen the whole 6 s, so the page lists every advertiser. Otherwise until something
+        can be dialled. active: ask every advertiser for its scan response."""
+        self.set_phase(Phase.Scanning)
+        if full:
+            self.ask_for_answers(active)
+        try:
+            self.hci.scan_start(active and full, SCAN_INTERVAL, SCAN_WINDOW)
+        except HciError as e:
+            self.fail(f"the scan would not start: {e}")
+        if full:
+            logline(
+                "mesh",
+                f"listening for every advertiser for {SCAN_MS // 1000}s"
+                + (", asking each for its scan response" if active else ""),
+            )
+        self.scanned = True
+        start = millis()
+        try:
+            while not self.pause_flag.is_set() and not elapsed(millis(), start, SCAN_MS):
+                self.beat()
+                self.absorb_commands()
+                self.hci.pump(0.05)
+                if full:
+                    continue
+                now = millis()
+                with self.stats_lock:
+                    enough = elapsed(now, start, CHOOSE_SCAN_MS) and self.nodes.choose(self.adv, now).any
+                if enough:
+                    break
+        finally:
+            self.hci.scan_stop()
+        self.log_answers()
+        self.note_network_id()
+
+    # ------------------------------------------------------------------ the attempt
+
+    def choose_target(self) -> Choice:
+        now = millis()
+        with self.stats_lock:
+            c = self.nodes.choose(self.adv, now)
+            self.nodes.dial(c)
+            # This dial answers the page's Connect via; its flag must not end it at the settle.
+            if c.why == Why.Asked:
+                self.reconnect_flag.clear()
+            nodes_heard = sum(1 for a in self.adv if current(a, now) and not a.network and a.unit >= 0)
+            network_heard = any(current(a, now) and a.network for a in self.adv)
+            address = format_address(c.via.addr) if c.any else ""
+            reason = reason_text(c)
+            self.s.via_unit = c.via.unit if c.any else NO_UNIT
+            self.s.via_address = address
+            self.s.via_reason = reason
+            self.s.via_advert_rssi = c.rssi
+        self.via_unit = c.via.unit if c.any else NO_UNIT
+        if not c.any:
+            self.fail(
+                f"nothing usable heard in a {SCAN_MS // 1000}s scan ({nodes_heard} node adverts, network address "
+                f"{'heard' if network_heard else 'not heard'})"
+            )
+        signal = f"{c.rssi} dBm" if c.rssi else "no advert"
+        if c.via.unit < 0:
+            logline("mesh", f"chose the network address {address} ({signal}): {reason}")
+        else:
+            logline("mesh", f"chose unit {c.via.unit}'s own address {address} ({signal}, {reason})")
+        return c
+
+    def read_conn_info(self) -> bool:
+        link = self.link
+        if link is None:
+            return False
+        interval, timeout = link.interval * 1250, link.timeout * 10
+        with self.stats_lock:
+            changed = interval != self.s.interval_us or timeout != self.s.supervision_ms
+            self.s.interval_us = interval
+            self.s.supervision_ms = timeout
+            self.s.mtu = link.mtu
+        return changed
+
+    def connect(self, via: Via) -> None:
+        self.set_phase(Phase.Connecting)
+        with self.stats_lock:
+            self.s.attempts += 1
+        params = ConnParams(INTERVAL_MIN, INTERVAL_MAX, LATENCY, SUPERVISION, SCAN_INTERVAL, SCAN_WINDOW)
+        address = format_address(via.addr)
+        start = millis()
+        link, status = self.hci.connect(address, via.type, params, CONNECT_TIMEOUT_MS / 1000)
+        if link is None:
+            self.never_linked = status in (CONN_FAILED_TO_ESTABLISH, -1)
+            what = "no answer in time" if status == -1 else reason_name(status)
+            self.fail(f"connect failed (0x{status & 0xFF:02x}) after {millis() - start}ms: {what}")
+        assert link is not None
+        self.link = link
+        try:
+            self.discover()
+        except LinkLost as e:
+            # A link that never carried a packet drops with 0x3e within a few intervals.
+            self.never_linked = e.reason == CONN_FAILED_TO_ESTABLISH
+            self.fail(
+                f"the link dropped during service discovery (0x{e.reason:02x}): {reason_name(e.reason)}"
+            )
+        except TimeoutError as e:
+            self.fail(f"service discovery: {e}")
+        self.read_conn_info()
+
+    def discover(self) -> None:
+        """MTU, then the Casambi characteristic and its CCCD, found afresh each time: their handles
+        differ between units ("Handle: 8" in casambi-bt-hass#41, "Handle: 9" in #94)."""
+        link, hci = self.link, self.hci
+        assert link is not None
+        r = hci.att_request(link, struct.pack("<BH", 0x02, MTU), 0x03)
+        if r[0] == 0x03:
+            link.mtu = min(MTU, struct.unpack_from("<H", r, 1)[0])
+        start, svc = 1, None
+        while start <= 0xFFFF and svc is None:
+            r = hci.att_request(link, struct.pack("<BHHH", 0x10, start, 0xFFFF, 0x2800), 0x11)
+            if r[0] != 0x11:
+                break
+            n, last = r[1], start
+            for i in range(2, len(r) - n + 1, n):
+                s, e = struct.unpack_from("<HH", r, i)
+                if r[i + 4 : i + n] == struct.pack("<H", SERVICE_UUID):
+                    svc = (s, e)
+                last = e
+            if last >= 0xFFFF:
+                break
+            start = last + 1
+        if svc is None:
+            self.fail("connected, but the gateway has no Casambi service")
+        assert svc is not None
+        chars: list[tuple[int, int, int, bytes]] = []
+        start = svc[0]
+        while start <= svc[1]:
+            r = hci.att_request(link, struct.pack("<BHHH", 0x08, start, svc[1], 0x2803), 0x09)
+            if r[0] != 0x09:
+                break
+            n = r[1]
+            for i in range(2, len(r) - n + 1, n):
+                dh, props, vh = struct.unpack_from("<HBH", r, i)
+                chars.append((dh, props, vh, bytes(r[i + 5 : i + n])))
+                start = dh + 1
+        for k, (_dh, props, vh, uu) in enumerate(chars):
+            if uu != CHAR_UUID_LE:
+                continue
+            end = chars[k + 1][0] - 1 if k + 1 < len(chars) else svc[1]
+            cccd = 0
+            if vh + 1 <= end:
+                r = hci.att_request(link, struct.pack("<BHH", 0x04, vh + 1, end), 0x05)
+                if r[0] == 0x05 and r[1] == 1:
+                    for i in range(2, len(r) - 3, 4):
+                        h, u16 = struct.unpack_from("<HH", r, i)
+                        if u16 == 0x2902:
+                            cccd = h
+            if not cccd:
+                self.fail("the Casambi characteristic has no notification descriptor")
+            self.vh, self.cccd = vh, cccd
+            self.write_with_response = bool(props & 0x08)
+            return
+        self.fail("connected, but the gateway has no Casambi characteristic")
+
+    def write(self, data: bytes, timed: bool = False) -> bool:
+        link = self.link
+        assert link is not None
+        for i in range(TRIES):
+            if link.lost:
+                return False
+            if i:
+                self.beat()
+                time.sleep(RETRY_MS / 1000)
+            start = millis()
+            try:
+                if self.write_with_response:
+                    r = self.hci.att_request(link, struct.pack("<BH", 0x12, self.vh) + data, 0x13, 5.0)
+                    ok = r[0] == 0x13
+                else:
+                    self.hci.att_write_command(link, self.vh, data)
+                    self.hci.pump(0)
+                    ok = True
+            except (LinkLost, TimeoutError):
+                ok = False
+            if timed:
+                self.note_write(millis() - start)
+            if ok:
+                return True
+        return False
+
+    def note_write(self, ms: int) -> None:
+        with self.stats_lock:
+            self.s.last_write_ms = ms
+            self.s.max_write_ms = max(self.s.max_write_ms, ms)
+        if ms > SLOW_WRITE_MS:
+            logline("mesh", f"write took {ms} ms")
+
+    def wait_rx(self, timeout_ms: int = STEP_TIMEOUT_MS) -> tuple[int, bytes] | None:
+        link = self.link
+        assert link is not None
+        end = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < end and not self.pause_flag.is_set():
+            while link.notifications:
+                at, h, v = link.notifications.popleft()
+                if h == self.vh:
+                    return at, v
+            if link.lost:
+                return None
+            self.beat()
+            self.hci.pump(0.05)
+        return None
+
+    def handshake(self) -> End:
+        """Refused when the network denied the key; raises _Fail otherwise when it went wrong."""
+        self.set_phase(Phase.Handshake)
+        link, hci, net = self.link, self.hci, self.net
+        assert link is not None
+        start = millis()
+        first = b""
+        reads = 0
+        try:
+            while not first and reads < TRIES and not link.lost and not self.pause_flag.is_set():
+                if reads:
+                    self.idle(RETRY_MS)
+                reads += 1
+                r = hci.att_request(link, struct.pack("<BH", 0x0A, self.vh), 0x0B, 5.0)
+                if r[0] == 0x0B:
+                    first = bytes(r[1:])
+        except LinkLost as e:
+            self.fail(f"the link dropped before the first read (0x{e.reason:02x}): {reason_name(e.reason)}")
+        except TimeoutError:
+            pass
+        if not first:
+            self.fail(f"the first read of the gateway returned nothing ({reads} tries)")
+        if reads > 1:
+            logline("mesh", f"the first read answered on try {reads}")
+        info = parse_first_response(first, net.protocol)
+        if info is None:
+            self.fail(
+                f"unexpected first answer: {first[0]:02x} {first[1] if len(first) > 1 else 0:02x}, "
+                f"{len(first)} bytes (protocol {net.protocol} expected)"
+            )
+        assert info is not None
+        self.nonce = bytes(info.nonce)
+        with self.stats_lock:
+            self.s.gateway_unit = info.unit
+            self.s.node_bytes = min(len(first), 255)
+            self.s.node_version = first[1]
+            self.s.node_mtu = info.mtu
+            self.s.node_flags = info.flags
+            advertised = self.nodes.target().unit
+            mismatch = self.nodes.on_node_info(info.unit)
+        if mismatch:
+            logline(
+                "mesh",
+                f"unit {advertised}'s advertisement led to unit {info.unit}: not trusted again this run",
+            )
+        try:
+            r = hci.att_request(link, struct.pack("<BHH", 0x12, self.cccd, 1), 0x13, 5.0)
+        except (LinkLost, TimeoutError):
+            r = b"\x01"
+        if r[0] != 0x13:
+            self.fail("subscribing to the gateway's notifications")
+
+        got = self.wait_rx()
+        if got is None:
+            self.fail("the gateway sent no public key")
+        assert got is not None
+        peer = parse_device_pubkey(got[1])
+        if peer is None:
+            self.fail(f"expected the gateway's public key, got type {got[1][0]:02x}, {len(got[1])} bytes")
+        assert peer is not None
+        exchanged = exchange(peer[0], peer[1])
+        if exchanged is None:
+            self.fail("ECDH with the gateway's key failed")
+        assert exchanged is not None
+        ox, oy, shared = exchanged
+        self.key = transport_key(shared)
+        # Not casambi-bt's 66 bytes alone: the official app's 67 first, falling back (connect_policy).
+        form = self.policy.form()
+        answer = key_exchange_response(ox, oy, form)
+        # Set before the write: a unit that refuses the bytes may fail the write itself.
+        self.reply_written = True
+        if not self.write(answer):
+            self.fail_after_reply("the write failed", "writing our public key")
+        got = self.wait_rx()
+        if got is None:
+            self.fail_after_reply("no answer", "the gateway did not answer the key exchange")
+        assert got is not None
+        if not is_key_exchange_ack(got[1]):
+            self.kex_why = "refused"
+            self.fail(f"the gateway refused the key exchange: type {got[1][0]:02x}, {len(got[1])} bytes")
+
+        digest = auth_digest(net.key, self.nonce, self.key)
+        packet = auth_packet(net.key_id, digest)
+        sealed = encrypt_then_mac(self.key, outgoing_nonce(self.nonce, 1), packet)
+        if sealed is None or not self.write(sealed):
+            self.fail_after_reply("the write failed", "writing the authentication")
+        got = self.wait_rx()
+        if got is None:
+            self.fail_after_reply("no answer", "the gateway did not answer the authentication")
+        assert got is not None
+        at, rx = got
+        answered = millis()
+        body = None
+        if len(rx) >= HEADER_LEN + MAC_LEN:
+            body = decrypt_and_verify(self.key, incoming_nonce(self.nonce, rx[:4]), rx)
+        # The MAC is keyed on the session key alone, so it verifies whatever network key was sent;
+        # the body says whether the key was taken (role 0 is not) and proves the gateway knows it.
+        if body is None:
+            self.fail_after_reply("the answer did not verify", "the authentication answer did not verify")
+        assert body is not None
+        verdict, role = auth_answer(body)
+        proof = -1
+        if verdict == AuthAnswer.Accepted and len(body) >= GATEWAY_PROOF_AT + 32:
+            expected = gateway_proof(net.key, answer[1:65], self.key)
+            proof = 1 if expected == body[GATEWAY_PROOF_AT : GATEWAY_PROOF_AT + 32] else 0
+        with self.stats_lock:
+            self.s.auth_bytes = len(body)
+            self.s.auth_code = body[0] if body else -1
+            self.s.auth_role = role
+            self.s.auth_proof = proof
+        ask_cloud = self.policy.on_auth(verdict)
+        if verdict == AuthAnswer.Refused:
+            self.kex_why = "refused the key"
+            if ask_cloud and not self.refresh:
+                self.refresh = True
+                logline(
+                    "mesh", f"the network refused key {net.key_id} twice: asking the cloud for the network"
+                )
+            try:
+                self.fail(
+                    f"the network denied key {net.key_id} access: the stored network may be out of date"
+                )
+            except _Fail:
+                return End.Refused
+        # The official Android app 3.21.1 ends a session whose gateway cannot prove it holds the
+        # network key; the proof matched a real gateway from this host's adapter.
+        if proof == 0:
+            self.kex_why = "gateway proof mismatched"
+            self.fail("the gateway's proof of the network key did not match")
+        if verdict == AuthAnswer.Accepted:
+            self.refresh = False
+        code = f"{body[0]:02x}" if body else "--"
+        if verdict == AuthAnswer.Unexpected:
+            logerror(
+                "mesh",
+                f"unexpected authentication answer {code}, {len(body)} bytes: continuing as casambi-bt does",
+            )
+        elif len(body) != AUTH_ANSWER_LEN:
+            logline("mesh", f"authentication answer of {len(body)} bytes, {AUTH_ANSWER_LEN} expected")
+        self.out_counter = 2
+        self.in_counter = struct.unpack_from("<I", rx)[0]
+        self.logged_replay = False
+        self.back_at = answered
+        self.valid_at = at
+        self.bad_in_row = 0
+        self.reported = 0
+        self.first_report_ms = -1
+        self.logged_mac = self.logged_config = self.logged_client = self.logged_stream = False
+        self.node_log_lines = 0
+        with self.stats_lock:
+            self.s.longest_gap_ms = 0
+        access = ""
+        if role >= 0:
+            name = access_name(role) or "unknown role"
+            access = f", access {name}" + (", gateway proof matched" if proof == 1 else "")
+        logline(
+            "mesh",
+            f"handshake with unit {info.unit} in {answered - start}ms: version byte {first[1]:02x}, key exchange: "
+            f"{form_name(form)}, authentication answer {code}, {len(body)} bytes{access}",
+        )
+        return End.Failed
+
+    # ------------------------------------------------------------------ operations
+
+    def send(self, a: Action) -> bool:
+        op = operation(self.origin, a.op, a.target, bytes(a.payload[: a.len]))
+        if not op:
+            return False
+        sealed = encrypt_then_mac(
+            self.key, outgoing_nonce(self.nonce, self.out_counter), data_packet(self.out_counter, op)
+        )
+        if sealed is None or not self.write(sealed, True):
+            return False
+        self.out_counter += 1
+        # Not casambi-bt's per-session count: the app reads origin >> 8 as the sender (rankjie fork).
+        self.origin = next_origin(self.origin)
+        with self.stats_lock:
+            self.s.packets_out += 1
+        return True
+
+    @staticmethod
+    def command_text(c: Command) -> tuple[str, str]:
+        """("unit 3 channel 2", "group 3" or "All lights"; "on at 128", "on" or "off")."""
+        if c.kind == Command.Kind.All:
+            target = "All lights"
+        elif c.kind == Command.Kind.Group:
+            target = f"group {c.id}"
+        elif c.channel >= 0:
+            target = f"unit {c.id} channel {c.channel + 1}"
+        else:
+            target = f"unit {c.id}"
+        if c.light.on and c.light.brightness >= 0:
+            state = f"on at {c.light.brightness}"
+        else:
+            state = "on" if c.light.on else "off"
+        return target, state
+
+    def mark_unconfirmed(self, units: int) -> None:
+        if not units:
+            return
+        with model_lock:
+            for i, u in enumerate(self.net.units):
+                if units >> i & 1:
+                    u.unconfirmed = True
+
+    def unit_list(self, units: int) -> str:
+        ids = [str(u.device_id) for i, u in enumerate(self.net.units) if units >> i & 1]
+        text = ("unit " if len(ids) == 1 else "units ") + ", ".join(ids[:12])
+        return text + (", ..." if len(ids) > 12 else "")
+
+    def group_done(self, s: Sent, ended: bool) -> None:
+        """A group entry is over: each member that never showed the state gets the command Home
+        Assistant would have sent it, unless a newer command or scene named it since."""
+        self.mark_unconfirmed(s.expect)
+        resend = fallback_members(s.expect, s.cmd.seq, self.touch, self.scene_seq)
+        skipped = s.expect & ~resend
+        reached = self.reached_of(s)
+        with self.journal_lock:
+            self.journal.group_done(s.cmd.ticket, millis(), reached, bin(s.replaced).count("1"), ended)
+        children = 0
+        for i in range(len(self.net.units)):
+            if resend >> i & 1:
+                children += self.take_for_unit(i, s.cmd)
+        with self.journal_lock:
+            self.journal.add_children(s.cmd.ticket, children)
+        target, state = self.command_text(s.cmd)
+        ms = (millis() - s.sent_at) & 0xFFFFFFFF
+        if ended:
+            head = f"{target} {state}: {reached} of {s.tracked} reached before the session ended"
+        else:
+            head = (
+                f"{target} {state}: {reached} of {s.tracked} reached within {ms // 1000}.{ms % 1000 // 100} s"
+            )
+        sent = left = ""
+        if resend:
+            sent = (
+                f"; {self.unit_list(resend)} held for the next one"
+                if ended
+                else (f"; sent to {self.unit_list(resend)} one by one")
+            )
+        if skipped:
+            why = "a scene since" if self.scene_seq > s.cmd.seq else "newer command"
+            left = f"; skipped {self.unit_list(skipped)} ({why})"
+        logline("mesh", head + sent + left)
+
+    def entry_gone(self, s: Sent, ended: bool) -> None:
+        if is_group(s.cmd):
+            self.group_done(s, ended)
+            return
+        self.mark_unconfirmed(s.expect)
+        self.journal_finish(s.cmd.ticket, Outcome.SessionEnded if ended else Outcome.Overflow)
+
+    def pushed_out(self, s: Sent) -> None:
+        self.entry_gone(s, False)
+
+    def execute_group(self, c: Command) -> bool:
+        net = self.net
+        everyone = c.kind == Command.Kind.All
+        group = -1 if everyone else net.group_index(c.id)
+        if not everyone and group < 0:
+            logerror("mesh", f"no group {c.id} in this network")
+            self.journal_finish(c.ticket, Outcome.Invalid)
+            return True
+        a = plan_group(TargetKind.All if everyone else TargetKind.Group, c.id, c.light)
+        what = expect_of(a)
+        members = net.members(group)
+        expect = noop = onoff = 0
+        with model_lock:
+            for i, u in enumerate(net.units):
+                t = net.type_of(u)
+                if not (members >> i & 1) or t is None or light_kind(t) == LightKind.None_:
+                    continue
+                how = track(u, t, what, self.confirm.awaited(i))
+                bit = 1 << i
+                # casambi-bt-hass turns an on/off-only light off with SetState: "SetLevel doesn't seem to work".
+                if what.kind == Expect.Kind.Off and light_kind(t) == LightKind.OnOff:
+                    if how == Track.Expect:
+                        onoff |= bit
+                elif how == Track.Expect:
+                    expect |= bit
+                elif how == Track.Noop:
+                    noop |= bit
+        sent_at = millis()
+        if not self.send(a):
+            return False
+        with self.journal_lock:
+            self.journal.sent(c.ticket, sent_at, bin(expect | noop).count("1"), bin(expect).count("1"))
+        self.confirm.on_sent(expect, noop, sent_at, what, c, self.pushed_out)
+        own = fallback_members(onoff, c.seq, self.touch, self.scene_seq)
+        children = 0
+        for i in range(len(net.units)):
+            if own >> i & 1:
+                children += self.take_for_unit(i, c)
+        with self.journal_lock:
+            self.journal.add_children(c.ticket, children)
+        target, state = self.command_text(c)
+        own_text = f"; on/off-only {self.unit_list(own)} sent off one by one" if own else ""
+        logline("mesh", f"{target} {state}{own_text}")
+        return True
+
+    def execute(self, c: Command) -> bool:
+        """False only when the link failed under it; a command naming nothing known is spent."""
+        if is_group(c):
+            return self.execute_group(c)
+        net = self.net
+        index = -1
+        how = Track.None_
+        what = Expect()
+        with model_lock:
+            if c.kind == Command.Kind.Scene:
+                if net.scene_index(c.id) < 0:
+                    logerror("mesh", f"no scene {c.id} in this network")
+                    self.journal_finish(c.ticket, Outcome.Invalid)
+                    return True
+                a = plan_scene(c.id)
+            else:
+                index = net.unit_index(c.id)
+                t = net.type_of(net.units[index]) if index >= 0 else None
+                a = plan_light(net.units[index], t, c.channel, c.light) if t is not None else Action()
+                if not a.valid or t is None:
+                    logerror("mesh", f"unit {c.id} channel {c.channel} is not a light this network has")
+                    self.journal_finish(c.ticket, Outcome.Invalid)
+                    return True
+                # Before the local echo below changes what the unit holds.
+                what = expect_of(a)
+                how = track(net.units[index], t, what, self.confirm.awaited(index))
+        # Before the write, which waits for its response: the unit's report can arrive meanwhile.
+        sent_at = millis()
+        if not self.send(a):
+            return False
+        with self.journal_lock:
+            self.journal.sent(
+                c.ticket, sent_at, 0 if how == Track.None_ else 1, 1 if how == Track.Expect else 0
+            )
+        if how != Track.None_:
+            bit = 1 << index
+            self.confirm.on_sent(
+                bit if how == Track.Expect else 0,
+                bit if how == Track.Noop else 0,
+                sent_at,
+                what,
+                c,
+                self.pushed_out,
+            )
+        if a.state and index >= 0:
+            with model_lock:
+                u = net.units[index]
+                t2 = net.type_of(u)
+                if t2 is not None:
+                    apply_sent_state(u, t2, a)
+                self.changed |= 1 << index
+        if c.kind == Command.Kind.Scene:
+            logline("mesh", f"scene {c.id}")
+        else:
+            target, state = self.command_text(c)
+            logline("mesh", f"{target} {state}")
+        return True
+
+    def expire_confirmations(self) -> None:
+        missed: list[str] = []
+
+        def gone(s: Sent) -> None:
+            if is_group(s.cmd):
+                self.group_done(s, False)
+                return
+            self.mark_unconfirmed(s.expect)
+            if s.expect:
+                self.journal_finish(s.cmd.ticket, Outcome.Unconfirmed)
+                target, state = self.command_text(s.cmd)
+                missed.append(f"{target} ({state})")
+
+        self.confirm.expire(millis(), gone)
+        with self.stats_lock:
+            self.s.confirm = self.confirm.counts()
+        if missed:
+            more = ", ..." if len(missed) > 8 else ""
+            logline(
+                "mesh",
+                f"no matching state report within {CONFIRM_MS // 1000}s: {', '.join(missed[:8])}{more}",
+            )
+
+    # ------------------------------------------------------------------ incoming packets
+
+    def log_frame(self, f: Frame) -> None:
+        sender = "a client" if is_client_frame(f) else f"unit {f.origin >> 8}"
+        kind = f.target & 0xFF
+        name = ""
+        payload = bytes(f.payload)
+        # As the official app 3.21.1 tells them: a button event goes to the switch's own unit (target
+        # type 6), byte 0 bit 7 pressed; an input event to target type 18.
+        if kind == BUTTON_TARGET and BUTTON_EVENT_OP <= f.opcode < BUTTON_EVENT_OP + 8 and payload:
+            name = f" (button {f.opcode - BUTTON_EVENT_OP} {'pressed' if payload[0] & 0x80 else 'released'})"
+        elif kind == INPUT_TARGET and NOTIFY_INPUT_OP <= f.opcode < NOTIFY_INPUT_OP + 8:
+            name = f" (input {f.opcode - NOTIFY_INPUT_OP})"
+        handle = f" handle {f.handle}" if f.handle >= 0 else ""
+        logline(
+            "mesh",
+            f"switch frame from {sender} to unit {f.target >> 8}/type {f.target & 0xFF}: op {f.opcode}{name} "
+            f"origin {f.origin:04x} age 0x{f.age:04x} life {f.lifetime}{handle} payload {payload.hex()}",
+        )
+
+    def frame_budget(self) -> None:
+        if not self.frame_lines or not elapsed(millis(), self.frame_window_at, FRAME_WINDOW_MS):
+            return
+        if self.frames_unlogged:
+            logline("mesh", f"{self.frames_unlogged} switch frames not logged (rate limit)")
+        self.frame_lines = 0
+        self.frames_unlogged = 0
+
+    def log_frames(self, body: bytes, at: int) -> None:
+        self.frame_budget()
+        counts = [0, 0, 0]  # frames, copies, clients
+
+        def each(f: Frame) -> None:
+            if is_client_frame(f):
+                counts[2] += 1
+                if not self.logged_client:
+                    self.logged_client = True
+                    self.log_frame(f)
+                return
+            counts[0] += 1
+            if self.copies.copy(f, at):
+                counts[1] += 1
+            elif self.frame_lines < FRAME_LINES:
+                if not self.frame_lines:
+                    self.frame_window_at = millis()
+                self.frame_lines += 1
+                self.log_frame(f)
+            else:
+                self.frames_unlogged += 1
+
+        whole = parse_invocations(body, each)
+        with self.stats_lock:
+            self.s.switch_frames += counts[0]
+            self.s.switch_copies += counts[1]
+            self.s.client_frames += counts[2]
+        if not whole and not self.logged_stream:
+            self.logged_stream = True
+            logline("mesh", f"switch packet that did not parse, {len(body)} bytes: {body.hex()}")
+
+    def note_config(self, body: bytes) -> None:
+        """Only its length and first two bytes: the body is the network's configuration."""
+        if self.logged_config:
+            return
+        self.logged_config = True
+        with self.stats_lock:
+            self.s.config_bytes = len(body)
+            self.s.config_head = struct.unpack_from(">H", body)[0] if len(body) >= 2 else 0
+        head = f", type bytes {body[0]:02x} {body[1]:02x}" if len(body) >= 2 else ""
+        logline("mesh", f"network config packet: {len(body)} bytes{head}")
+
+    def handle(self, at: int, data: bytes) -> None:
+        body = None
+        if len(data) >= HEADER_LEN + MAC_LEN:
+            body = decrypt_and_verify(self.key, incoming_nonce(self.nonce, data[:4]), data)
+        # Units count up from the authentication answer. casambi-bt does not check, so a packet
+        # replayed into the session would be taken again; refused here, the first one logged.
+        counter = struct.unpack_from("<I", data)[0] if body else 0
+        replayed = bool(body) and counter <= self.in_counter
+        with self.stats_lock:
+            self.s.packets_in += 1
+            if not body or replayed:
+                self.s.bad_packets += 1
+            elif body[0] == Packet.SwitchEvent:
+                self.s.switch_packets += 1
+        if not body:
+            self.bad_in_row = min(self.bad_in_row + 1, 255)
+            if not self.logged_mac:
+                self.logged_mac = True
+                logerror(
+                    "mesh", f"a notification failed its MAC: {len(data)} bytes, starting {data[:8].hex()}"
+                )
+            return
+        if replayed:
+            if not self.logged_replay:
+                self.logged_replay = True
+                logerror("mesh", f"packet counter {counter} after {self.in_counter}: refused as a replay")
+            return
+        self.in_counter = counter
+        self.bad_in_row = 0
+        with self.stats_lock:
+            self.s.longest_gap_ms = max(self.s.longest_gap_ms, (at - self.valid_at) & 0xFFFFFFFF)
+        self.valid_at = at
+        kind, rest = body[0], bytes(body[1:])
+        if kind == Packet.SwitchEvent:
+            self.log_frames(rest, at)
+        elif kind == Packet.NetworkConfig:
+            self.note_config(rest)
+        elif kind == Packet.Unpaired:
+            logerror("mesh", f"unit {self.s.gateway_unit} says it was unpaired from the network")
+        elif kind == Packet.SignatureRole and rest:
+            logline("mesh", f"signature authentication answer: access {access_name(rest[0]) or 'unknown'}")
+        elif kind == Packet.NodeLog and self.node_log_lines < NODE_LOG_LINES:
+            self.node_log_lines += 1
+            text = "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in rest[:96])
+            logline("mesh", f"unit {self.s.gateway_unit}'s own log: {text}{'...' if len(rest) > 96 else ''}")
+        if kind != Packet.UnitState:
+            return
+        now = millis()
+        if self.first_report_ms < 0:
+            self.first_report_ms = (now - self.back_at) & 0xFFFFFFFF
+        self.report_at = now
+        late: list[tuple[int, int]] = []
+        net = self.net
+
+        def each(r: UnitReport) -> None:
+            i = net.unit_index(r.id)
+            if i < 0:
+                return
+            if not (self.reported >> i & 1):
+                self.reported |= 1 << i
+                self.burst_ms_ = (now - self.back_at) & 0xFFFFFFFF
+            u = net.units[i]
+            raw = bytes(r.state[:MAX_STATE]).ljust(MAX_STATE, b"\0")
+            # Not con, sid or extra: nothing published carries them, and a scene recall moves sid.
+            changed = not u.reported or u.online != r.online or u.on != r.on or bytes(u.raw) != raw
+            u.raw[:] = raw
+            u.online, u.on = r.online, r.on
+            u.reported = u.heard = True
+            u.flags, u.priority = r.flags, r.priority
+            u.con, u.sid, u.extra = r.con, r.sid, r.extra
+            u.reported_at = at
+            u.unconfirmed = False
+            if changed:
+                self.changed |= 1 << i
+            t = net.type_of(u)
+            if t is None:
+                return
+            ms = self.confirm.on_report(i, at, lambda e: reached(u, t, e))
+            if ms > SLOW_CONFIRM_MS:
+                late.append((r.id, ms))
+
+        with model_lock:
+            whole = parse_unit_states(rest, each)
+        for uid, ms in late:
+            logline("mesh", f"unit {uid} reported its new state after {ms} ms")
+        if not whole:
+            logerror("mesh", f"a unit state packet ended mid-entry ({len(body)} bytes)")
+
+    def drain(self) -> None:
+        link = self.link
+        if link is None:
+            return
+        while link.notifications:
+            at, h, v = link.notifications.popleft()
+            if h == self.vh:
+                self.handle(at, v)
+
+    def log_side_counters(self) -> None:
+        self.frame_budget()
+        link = self.link
+        if link is None:
+            return
+        with self.stats_lock:
+            self.s.param_requests = link.param_requests
+            self.s.last_request = ParamRequest(*link.last_request)
+            requests, r = self.s.param_requests, self.s.last_request
+        if requests != self.logged_requests:
+            self.logged_requests = requests
+            logline(
+                "mesh",
+                f"the gateway asked for a {r.interval_min * 1.25:.2f}-{r.interval_max * 1.25:.2f}ms interval, "
+                f"latency {r.latency}, a {r.timeout * 10}ms timeout ({requests} so far)",
+            )
+
+    def all_reported(self) -> bool:
+        everyone = self.net.members(-1)
+        return (self.reported & everyone) == everyone
+
+    def log_burst(self) -> None:
+        units = online = 0
+        missing: list[str] = []
+        with model_lock:
+            for i, u in enumerate(self.net.units):
+                if self.reported >> i & 1:
+                    units += 1
+                    online += 1 if u.online else 0
+                else:
+                    missing.append(str(u.device_id))
+        with self.stats_lock:
+            self.s.burst_units = units
+            self.s.burst_online = online
+            self.s.burst_first_ms = self.first_report_ms
+            self.s.burst_ms = self.burst_ms_
+        last, self.last_burst = self.last_burst, units
+        if self.first_report_ms < 0:
+            logline(
+                "mesh", f"no state report within {(millis() - self.back_at) & 0xFFFFFFFF}ms of authentication"
+            )
+            return
+        gone = (
+            f"; not reported: {', '.join(missing[:16])}{', ...' if len(missing) > 16 else ''}"
+            if missing
+            else ""
+        )
+        before = f"; previous session {last}" if last >= 0 else ""
+        logline(
+            "mesh",
+            f"state burst: first report {self.first_report_ms} ms after authentication, {units} of "
+            f"{len(self.net.units)} units reported ({online} online) by {self.burst_ms_} ms{gone}{before}",
+        )
+
+    def check_link(self, during: str) -> End | None:
+        link = self.link
+        assert link is not None
+        if link.lost:
+            if during:
+                self.fail(f"the link dropped {during} (0x{link.reason:02x}): {reason_name(link.reason)}")
+            return End.Dropped
+        if self.pause_flag.is_set() or self.reconnect_flag.is_set():
+            return End.Asked
+        if self.bad_in_row >= DESYNC_AFTER:
+            if during:
+                self.fail(f"session desynchronised {during}: {DESYNC_AFTER} bad MACs in a row")
+            return End.Desynchronised
+        return None
+
+    def settle(self) -> End | None:
+        """casambi-bt is ready at the authentication answer, and a held command built on a unit's
+        state would then build on the state before the outage (connect_policy's settle bounds)."""
+        self.set_phase(Phase.Settling)
+        self.settling_flag = True
+        while True:
+            self.beat()
+            self.absorb_commands()
+            end = self.check_link("while reading the state burst")
+            if end is not None:
+                return end
+            now = millis()
+            if settle_done(
+                (now - self.back_at) & 0xFFFFFFFF,
+                0,
+                self.all_reported(),
+                self.first_report_ms >= 0,
+                (now - self.report_at) & 0xFFFFFFFF,
+            ):
+                break
+            self.drain()
+            self.hci.pump(0.02)
+            self.drain()
+        self.log_burst()
+        return None
+
+    def start_survey(self, active: bool) -> None:
+        self.ask_for_answers(active)
+        try:
+            self.hci.scan_start(active, SURVEY_INTERVAL, SURVEY_WINDOW)
+        except HciError as e:
+            self.survey_asks = False
+            logerror("mesh", f"the survey scan would not start: {e}")
+            return
+        self.surveying = True
+        self.survey_until = millis()
+        with self.stats_lock:
+            self.s.surveying = True
+        logline(
+            "mesh",
+            f"listening for every advertiser for {SURVEY_MS // 1000}s, beside the session"
+            + (", asking each for its scan response" if active else ""),
+        )
+
+    def end_survey(self) -> None:
+        self.hci.scan_stop()
+        self.surveying = False
+        with self.stats_lock:
+            self.s.surveying = False
+        self.log_answers()
+        self.note_network_id()
+
+    def serve(self) -> End:
+        self.set_phase(Phase.Ready)
+        link = self.link
+        assert link is not None
+        now = millis()
+        self.ready_since = now
+        rssi = self.hci.read_rssi(link)
+        self.last_rssi = now
+        with self.stats_lock:
+            self.s.sessions += 1
+            self.s.settled_rssi = rssi
+            self.s.link_rssi = rssi
+            if self.was_dropped:
+                self.s.last_reconnect_ms = (now - self.dropped_at) & 0xFFFFFFFF
+            s = dataclasses.replace(self.s)
+        self.ready_flag = True
+        self.settling_flag = False
+        back = f", back {s.last_reconnect_ms}ms after the drop" if self.was_dropped else ""
+        logline(
+            "mesh",
+            f"ready: interval {s.interval_us / 1000:g}ms, timeout {s.supervision_ms}ms, mtu {s.mtu}, "
+            f"link {rssi} dBm{back}",
+        )
+        self.was_dropped = False
+        while True:
+            self.beat()
+            self.log_side_counters()
+            end = self.check_link("")
+            if end is not None:
+                return end
+            if not self.lasting and elapsed(millis(), self.ready_since, STABLE_MS):
+                self.lasting = True
+                self.failures_in_row = 0
+                with self.stats_lock:
+                    self.nodes.on_lasting()
+                    self.s.network_failures = self.nodes.network_failures()
+                if not self.policy.locked():
+                    self.policy.on_lasting()
+                    self.note_form()
+                    logline(
+                        "mesh",
+                        f"key exchange locked to {form_bytes(self.policy.form())} after a lasting session",
+                    )
+            if self.survey_flag.is_set() and not self.surveying:
+                self.survey_flag.clear()
+                self.start_survey(self.survey_active)
+            if self.surveying and elapsed(millis(), self.survey_until, SURVEY_MS):
+                self.end_survey()
+            self.absorb_commands()
+            # One command per pass, notifications drained between them: the gateway answers each
+            # with unit states.
+            self.hci.pump(0 if self.pending.count() else 0.02)
+            self.drain()
+            c = self.pending.pop(millis(), self.back_at) if not link.lost else None
+            if c is not None and not self.execute(c):
+                with self.journal_lock:
+                    self.journal.write_failed(c.ticket)
+                self.pending.requeue(c)
+                return End.Dropped if link.lost else End.WriteFailed
+            self.expire_confirmations()
+            if elapsed(millis(), self.last_rssi, RSSI_EVERY_MS):
+                self.last_rssi = millis()
+                rssi = self.hci.read_rssi(link)
+                with self.stats_lock:
+                    self.s.link_rssi = rssi
+                if self.read_conn_info():
+                    st = self.stats_copy()
+                    logline(
+                        "mesh", f"now interval {st.interval_us / 1000:.2f}ms, timeout {st.supervision_ms}ms"
+                    )
+
+    def note_form(self) -> None:
+        with self.stats_lock:
+            self.s.kex_form = self.policy.form()
+            self.s.kex_locked = self.policy.locked()
+
+    def ended(self, end: End) -> None:
+        lasted = (millis() - self.ready_since) & 0xFFFFFFFF
+        secs = lasted // 1000
+        link = self.link
+        reason = link.reason if link is not None else 0
+        if end in (End.Dropped, End.Desynchronised):
+            self.dropped_at = millis()
+            self.was_dropped = True
+        with self.stats_lock:
+            gap = self.s.longest_gap_ms
+        text = ""
+        if end == End.Dropped:
+            text = f"{reason_name(reason)} (0x{reason:02x}) after {secs}s"
+        elif end == End.Desynchronised:
+            text = f"session desynchronised: {DESYNC_AFTER} bad MACs in a row, after {secs}s"
+        elif end == End.WriteFailed:
+            text = f"a write failed on a live link; hung up after {secs}s"
+        if text:
+            text += f", longest silence {gap // 1000}.{gap % 1000 // 100} s"
+        self.why = text
+        with self.stats_lock:
+            self.s.link_rssi = 0
+            self.s.longest_session_ms = max(self.s.longest_session_ms, lasted)
+            if end == End.Asked:
+                return
+            self.s.last_disconnect = text
+            if end == End.Dropped:
+                if reason == 0x08:
+                    self.s.drops_timeout += 1
+                elif reason == 0x13:
+                    self.s.drops_closed += 1
+                else:
+                    self.s.drops_other += 1
+            if end == End.Desynchronised:
+                self.s.drops_desync += 1
+            if end != End.WriteFailed:
+                self.s.drops += 1
+        logerror("mesh", f"session ended: {text}")
+
+    def hang_up(self) -> None:
+        self.ready_flag = False
+        self.settling_flag = False
+        if self.surveying:
+            self.end_survey()
+        link, self.link = self.link, None
+        if link is not None and self.hci.sock is not None:
+            try:
+                self.hci.disconnect(link)
+            except HciError as e:
+                logerror("mesh", f"hanging up: {e}")
+        with self.stats_lock:
+            self.s.auth_bytes = self.s.auth_code = self.s.auth_role = self.s.auth_proof = -1
+            self.s.interval_us = self.s.supervision_ms = self.s.mtu = 0
+
+    def after_nodes(self, a: Attempt) -> None:
+        with self.stats_lock:
+            unit = self.nodes.target().unit
+            o = self.nodes.after_attempt(a, millis())
+            self.s.network_failures = self.nodes.network_failures()
+        if o.cooled:
+            logline("mesh", f"unit {unit}'s own address cooled for {COOL_MS // 60000} min: {self.why}")
+
+    def flipped(self, end: End, since_auth: int) -> None:
+        why = self.kex_why
+        if end in (End.Dropped, End.Desynchronised, End.WriteFailed):
+            why = f"session ended after {since_auth // 1000}s"
+        nxt = self.policy.form()
+        self.note_form()
+        other = KexForm.Library if nxt == KexForm.App else KexForm.App
+        logline(
+            "mesh",
+            f"the key exchange in {form_bytes(other)} did not lead to a lasting session: {why}; "
+            f"the next attempt sends {form_bytes(nxt)}",
+        )
+
+    # ------------------------------------------------------------------ the adapter
+
+    def open_adapter(self) -> bool:
+        try:
+            self.hci.open()
+        except (HciError, OSError) as e:
+            self.hci.close()
+            self.hci_errors += 1
+            logerror("mesh", f"the Bluetooth adapter would not open: {e}; trying again in 30 s")
+            return False
+        self.hci.on_adv = self.on_adv
+        self.adapter_info = Adapter(
+            self.hci.dev,
+            self.hci.address,
+            self.hci.hci_version,
+            self.hci.manufacturer,
+            self.hci.acl_mtu,
+            self.hci.acl_buffers,
+            self.hci_errors,
+        )
+        logline(
+            "mesh",
+            f"adapter hci{self.hci.dev} {self.hci.address}: HCI version {self.hci.hci_version}, manufacturer "
+            f"{self.hci.manufacturer}, ACL {self.hci.acl_mtu} bytes x {self.hci.acl_buffers}",
+        )
+        return True
+
+    # ------------------------------------------------------------------ the probe
+
+    def run_probe(self) -> None:
+        with self.stats_lock:
+            p = self.probe_res.asked
+            pid = self.probe_res.id
+            self.probe_res.running = True
+        self.set_phase(Phase.Connecting)
+        r = ProbeResult(id=pid, done=True, asked=p, address=p.addr)
+        params = ConnParams(
+            p.interval_min, p.interval_max, p.latency, p.timeout, p.scan_interval, p.scan_window
+        )
+        start = millis()
+        for i in range(max(1, min(p.repeat, 50))):
+            if self.pause_flag.is_set():
+                break
+            start = millis()
+            link, status = self.hci.connect(p.addr, p.type, params, CONNECT_TIMEOUT_MS / 1000)
+            r.tries += 1
+            outcome = "L"
+            if link is not None:
+                self.hci.wait(lambda lk=link: lk.lost, min(1.0, p.hold_ms / 1000))  # type: ignore[misc]
+            if link is not None and not link.lost:
+                r.connected = True
+                r.links += 1
+                r.interval, r.latency, r.timeout = link.interval, link.latency, link.timeout
+                self.hci.wait(lambda lk=link: lk.lost, max(0.0, p.hold_ms / 1000 - 1.0))  # type: ignore[misc]
+                r.held = not link.lost
+                if not r.held:
+                    r.error, outcome = link.reason, "d"
+                self.hci.disconnect(link)
+            else:
+                r.error = link.reason if link is not None else status
+                outcome = "x" if r.error == CONN_FAILED_TO_ESTABLISH else "t" if r.error == -1 else "?"
+                if link is not None:
+                    r.links += 0
+            if i < 50:
+                r.outcomes += outcome
+            time.sleep(0.2)
+        r.ms = (millis() - start) & 0xFFFFFFFF
+        with self.stats_lock:
+            self.probe_res = r
+        self.probe_waiting.clear()
+        logline(
+            "mesh",
+            f"probe {pid}: {p.addr} type {p.type}, interval {p.interval_min}-{p.interval_max}, timeout {p.timeout}: "
+            f"{r.links} of {r.tries} dials linked [{r.outcomes}]; last error 0x{r.error & 0xFF:02x}",
+        )
+
+    # ------------------------------------------------------------------ the loop
+
+    def run(self) -> None:
+        logline(
+            "mesh",
+            f"started: interval {INTERVAL_MIN * 1.25:g}-{INTERVAL_MAX * 1.25:g}ms, supervision {SUPERVISION * 10}ms asked",
+        )
+        self.note_form()
+        while True:
+            self.beat()
+            try:
+                if self.pause_flag.is_set():
+                    self.hang_up()
+                    self.hci.close()
+                    self.set_phase(Phase.Paused)
+                    time.sleep(0.5)
+                    continue
+                if self.hci.sock is None and not self.open_adapter():
+                    self.set_phase(Phase.Backoff)
+                    self.pause_flag.wait(30)
+                    continue
+                if self.probe_waiting.is_set():
+                    self.run_probe()
+                    continue
+                if not self.sessions_on:
+                    self.reconnect_flag.clear()
+                    self.set_phase(Phase.Idle)
+                    self.idle(1000)
+                    continue
+                self.attempt()
+            except HciError as e:
+                self.hci_errors += 1
+                self.adapter_info.hci_errors = self.hci_errors
+                logerror("mesh", f"the adapter failed: {e}; reopening it")
+                self.ready_flag = self.settling_flag = False
+                self.link = None
+                self.hci.close()
+                self.set_phase(Phase.Backoff)
+                self.pause_flag.wait(2)
+
+    def attempt(self) -> None:
+        self.reconnect_flag.clear()
+        self.via_unit = NO_UNIT
+        self.why = ""
+        with self.stats_lock:
+            c = self.nodes.choose(self.adv, millis())
+        listen = self.survey_flag.is_set()
+        active = listen and self.survey_active
+        if listen:
+            self.survey_flag.clear()
+        rescan = (
+            listen
+            or not c.any
+            or (
+                c.why != Why.Asked
+                and (
+                    self.timed_out or (self.failures_in_row > 0 and self.failures_in_row % RESCAN_AFTER == 0)
+                )
+            )
+        )
+        self.reply_written = False
+        self.never_linked = False
+        self.lasting = False
+        end = End.Failed
+        try:
+            if rescan:
+                self.scan(listen or not self.scanned, active)
+            if self.pause_flag.is_set():
+                raise _Fail("paused")
+            choice = self.choose_target()
+            self.connect(choice.via)
+            end = self.handshake()
+            if end != End.Refused:
+                settled = self.settle()
+                if settled is not None:
+                    end = settled
+                else:
+                    end = self.serve()
+                    self.ended(end)
+                    self.confirm.end_session(lambda s: self.entry_gone(s, True))
+        except _Fail:
+            pass
+        since_auth = (millis() - self.back_at) & 0xFFFFFFFF
+        link = self.link
+        link_lost = link is not None and link.lost
+        self.timed_out = link_lost and link is not None and link.reason == 0x08
+        self.hang_up()
+        a = Attempt(
+            reply_written=self.reply_written,
+            end=end,
+            lasting=self.lasting,
+            link_lost=link_lost,
+            form_locked=self.policy.locked(),
+        )
+        self.after_nodes(a)
+        if self.policy.after_attempt(a):
+            self.flipped(end, since_auth)
+        backoff = backs_off(end, self.lasting)
+        if backoff:
+            self.failures_in_row = min(self.failures_in_row + 1, 255)
+        if not backoff or self.pause_flag.is_set():
+            return
+        self.set_phase(Phase.Backoff)
+        self.idle(BACKOFF_MS[min(self.failures_in_row, len(BACKOFF_MS) - 1)])
+
+    def stats_copy(self) -> Stats:
+        with self.stats_lock:
+            s = dataclasses.replace(self.s)
+            s.confirm = dataclasses.replace(self.s.confirm) if self.s.confirm is not None else None
+            s.last_request = dataclasses.replace(self.s.last_request)
+        if self.ready_flag:
+            s.session_ms = (millis() - self.ready_since) & 0xFFFFFFFF
+            s.valid_rx_age_ms = (millis() - self.valid_at) & 0xFFFFFFFF
+        return s
+
+
+_e: _Engine | None = None
+
+
+def _engine() -> _Engine:
+    if _e is None:
+        raise RuntimeError("mesh not started")
+    return _e
+
+
+def begin(network: Network, address: str, hci_dev: int = 0) -> None:
+    global _e
+    if _e is not None:
+        return
+    _e = _Engine(network, address)
+    _e.hci.dev = hci_dev
+    _e.thread.start()
+
+
+def started() -> bool:
+    return _e is not None
+
+
+def submit(c: Command) -> tuple[bool, int]:
+    e = _e
+    if e is None:
+        logerror("mesh", "no network loaded yet; command dropped")
+        return False, 0
+    c.ticket = e.next_ticket()
+    with e.journal_lock:
+        e.journal.received(c, c.at_ms)
+    e.cmd_queue.put(c)
+    return True, c.ticket
+
+
+def command(ticket: int) -> JournalEntry | None:
+    e = _e
+    if e is None:
+        return None
+    with e.journal_lock:
+        found = e.journal.find(ticket)
+        return dataclasses.replace(found) if found is not None else None
+
+
+def commands() -> list[JournalEntry]:
+    e = _e
+    if e is None:
+        return []
+    with e.journal_lock:
+        n = e.journal.count()
+        return [dataclasses.replace(e.journal.at(i)) for i in range(max(0, n - JOURNAL_ENTRIES), n)]
+
+
+def reconnect() -> None:
+    if _e is not None:
+        _e.reconnect_flag.set()
+
+
+def survey(active: bool = False) -> None:
+    if _e is not None:
+        _e.survey_active = active
+        _e.survey_flag.set()
+
+
+def connect_via(unit: int) -> bool:
+    e = _e
+    if e is None:
+        return False
+    with e.stats_lock:
+        ok = e.nodes.ask(e.adv, unit)
+    if ok:
+        e.reconnect_flag.set()
+    return ok
+
+
+def pause() -> None:
+    if _e is not None:
+        _e.pause_flag.set()
+
+
+def wait_paused(timeout: float) -> bool:
+    e = _e
+    if e is None:
+        return True
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if e.stats_copy().phase == Phase.Paused:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def take_refresh_request() -> bool:
+    e = _e
+    if e is None or not e.refresh:
+        return False
+    e.refresh = False
+    return True
+
+
+def settings() -> Settings:
+    return Settings(
+        INTERVAL_MIN * 1.25,
+        INTERVAL_MAX * 1.25,
+        SUPERVISION * 10,
+        MTU,
+        SCAN_MS,
+        SURVEY_MS,
+        CONNECT_TIMEOUT_MS,
+        STEP_TIMEOUT_MS,
+        BACKOFF_MS[-1],
+    )
+
+
+def stats() -> Stats:
+    e = _e
+    return e.stats_copy() if e is not None else Stats()
+
+
+def advertisers() -> list[Advertiser]:
+    e = _e
+    if e is None:
+        return []
+    now = millis()
+    out = []
+    with e.stats_lock:
+        for a in e.adv:
+            if not a.used:
+                continue
+            out.append(
+                Advertiser(
+                    a.text,
+                    a.rssi,
+                    a.unit,
+                    a.len,
+                    a.protocol,
+                    a.network,
+                    a.connectable,
+                    e.nodes.candidate(a, now),
+                    e.nodes.distrusted(a.unit),
+                    e.nodes.cool_left_ms(a.unit, now),
+                    (now - a.seen) & 0xFFFFFFFF,
+                    a.scan_responses,
+                )
+            )
+    out.sort(key=lambda x: -x.rssi)
+    return out
+
+
+def answerers() -> list[Answerer]:
+    e = _e
+    if e is None:
+        return []
+    with e.stats_lock:
+        return sorted((dataclasses.replace(a) for a in e.answer_slots.values()), key=lambda a: -a.rssi)
+
+
+def radio() -> Radio:
+    e = _e
+    return Radio(e.sessions_on if e is not None else True)
+
+
+def set_radio(r: Radio) -> str | None:
+    e = _e
+    if e is None:
+        return "no network loaded yet"
+    if e.sessions_on != r.sessions:
+        e.sessions_on = r.sessions
+        if not r.sessions:
+            e.reconnect_flag.set()
+        logline("mesh", "sessions " + ("on" if r.sessions else "off: the session ends and none is dialled"))
+    return None
+
+
+def adapter() -> Adapter:
+    e = _e
+    return dataclasses.replace(e.adapter_info) if e is not None else Adapter()
+
+
+def advert_address(unit: int) -> tuple[str, int] | None:
+    e = _e
+    if e is None:
+        return None
+    with e.stats_lock:
+        for a in e.adv:
+            if a.used and ((unit == -1 and a.network) or (unit >= 0 and not a.network and a.unit == unit)):
+                return a.text, a.addr_type
+    return None
+
+
+def probe(p: Probe) -> int | None:
+    e = _e
+    if e is None or e.probe_waiting.is_set():
+        return None
+    with e.stats_lock:
+        e.probe_ids += 1
+        e.probe_res = ProbeResult(id=e.probe_ids, asked=p, address=p.addr)
+        pid = e.probe_ids
+    e.probe_waiting.set()
+    return pid
+
+
+def probe_result() -> ProbeResult:
+    e = _e
+    if e is None:
+        return ProbeResult()
+    with e.stats_lock:
+        return dataclasses.replace(e.probe_res)
+
+
+def probe_defaults() -> Probe:
+    return Probe("", 0, INTERVAL_MIN, INTERVAL_MAX, LATENCY, SUPERVISION, SCAN_INTERVAL, SCAN_WINDOW, 3000, 1)
+
+
+def ready() -> bool:
+    return _e is not None and _e.ready_flag
+
+
+def settling() -> bool:
+    return _e is not None and _e.settling_flag
+
+
+def heartbeat_age_ms() -> int:
+    e = _e
+    return (millis() - e.heartbeat) & 0xFFFFFFFF if e is not None else 0
+
+
+def take_changed() -> int:
+    e = _e
+    if e is None:
+        return 0
+    with model_lock:
+        c, e.changed = e.changed, 0
+    return c

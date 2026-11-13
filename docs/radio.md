@@ -1,0 +1,51 @@
+# The radio
+
+## The adapter
+
+Any Bluetooth 4.0 or later adapter Linux drives with `btusb` or a built-in controller: the service
+speaks plain HCI to it and needs nothing vendor-specific. It takes the adapter over the kernel's
+HCI user channel (`HCI_CHANNEL_USER`), which gives one process the whole controller:
+
+- **No bluetoothd.** While BlueZ holds the adapter the channel refuses to open (`Device or resource
+  busy`); the service logs that and tries again every 30 s. On a host that uses Bluetooth for
+  anything else, give the service a second adapter and set `HCI_DEV`.
+- **No root on the host.** Opening the channel needs `CAP_NET_ADMIN`; the container is granted it
+  (with `CAP_NET_RAW` and the host's network namespace, where the Bluetooth sockets live), so the
+  host user needs only Docker.
+- **One process at a time.** Raw-HCI tools, `btmgmt` and the service exclude each other: stop the
+  service (`make stop`) before using the adapter for anything else.
+
+The adapter is reset when the service starts, and reopened when it errors or disappears
+(`device.adapter.hci_errors` counts those). Its address, HCI version and manufacturer are in
+`/api/status` under `device.adapter`.
+
+## The link
+
+| Setting | Value | Why |
+|---|---|---|
+| Scan | 60 ms interval, 60 ms window, passive | nothing shares the radio; duplicates kept, so every advertisement refreshes the RSSI |
+| Connection interval asked | 30–40 ms, latency 0 | casambi-bt's; the gateway then asks for 20–40 ms |
+| Supervision timeout | 4 s | the gateway asks for 1 s; the longer one is kept, as the firmware did |
+| ATT MTU | 247 asked | units answer 158 |
+| Connect timeout | 8 s | then the request is cancelled |
+| Redial | 0, 1, 1, 2, 5, 10, 15 s after failures in a row | the official app redials about 1 s after any failure |
+
+The gateway asks for its own parameters over L2CAP right after connecting; they are accepted
+with the longer timeout. A refusal has never met a Casambi unit, and nRF5's `ble_conn_params`
+ends a link whose requests keep failing.
+
+## How the target is chosen
+
+The rules are in `connect_policy.py` and listed under "The network" in `docs/protocol.md`. In
+short: the network address, as the official app dials it; after three failures in a row there, the
+strongest unit's own address for one attempt; a unit that fails is cooled down for 5 minutes. The
+page's Connect via and `POST /api/connect` override the choice for one attempt.
+
+## What was measured
+
+On the host this was built on, an Intel laptop adapter in the same room as an ESP32 that could not
+link at all: 15 to 16 of 20 link-layer dials linked to each unit tried, and 5 of 5 full sessions
+through the network address reached ready, every unit reporting within 0.07 s of the
+authentication answer, the gateway's proof of the network key matching. Those sessions ran while
+another controller (Home Assistant's casambi_bt, on another host) held its own session with the
+same network.

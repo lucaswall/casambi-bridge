@@ -1,0 +1,230 @@
+<!doctype html>
+<!-- The service's status and control page. Self-contained: it is opened from a phone under the
+lights, and a CDN round trip is the one thing that would make it hang. Everything shown arrives
+through textContent, never innerHTML: unit and scene names come from the Casambi app. A slider is
+held by pointer events, not focus: Safari never focuses a range input, so a poll would move it
+under the finger, and Chrome keeps it focused long after release. A touch on the heard list holds
+it still for 5 s, so a poll cannot replace a button being tapped. The errors are fetched when their
+count changes, and after a restart, which starts the count at zero again. The raw unit states are
+fetched only while their section is open, so every poll stays small. -->
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>casambi-bridge</title>
+<link rel="service-desc" type="application/json" href="/openapi.json">
+<style>
+:root{--bg:#0e1116;--card:#171c24;--line:#262d38;--fg:#e6eaf0;--dim:#8b95a5;--ok:#3ddc84;--warn:#f0b429;--bad:#ff6b6b;--acc:#4f8cff}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:720px;margin:0 auto}
+h1{font-size:14px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim);margin:0 0 12px;display:flex;gap:10px}
+h1 span{margin-left:auto;letter-spacing:0;text-transform:none}
+h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim);margin:0 0 8px;display:flex;gap:8px;align-items:center}
+h2 button{margin-left:auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:2px 16px}
+.grid div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);padding:4px 0}
+.grid span{color:var(--dim)}
+.grid b{text-align:right;overflow-wrap:anywhere}
+.grid button{flex:none;padding:2px 8px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.row{display:grid;grid-template-columns:12px 1fr auto;gap:4px 10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
+.row .dot{width:10px;height:10px;border-radius:50%;background:var(--line)}
+.row .dot.on{background:var(--warn)}.row .dot.gone{background:var(--bad)}
+.row .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .name small{color:var(--dim)}.row .name small.warn{color:var(--warn)}
+.row .ctl{display:flex;gap:6px;align-items:center}
+.row input[type=range]{grid-column:2/4;width:100%;accent-color:var(--acc)}
+button{background:var(--line);color:var(--fg);border:0;border-radius:8px;padding:6px 12px;font:inherit;font-size:13px}
+button:active{background:var(--acc)}
+button:disabled{opacity:.5}
+.scenes{display:flex;flex-wrap:wrap;gap:6px}
+#msg{min-height:1.4em;color:var(--dim);font-size:13px;margin:0 0 8px}
+pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;max-height:340px;overflow:auto}
+summary{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim);cursor:pointer}
+details[open] summary{margin-bottom:8px}
+</style></head><body><main>
+<h1>casambi-bridge <span id="stale">connecting</span></h1>
+<div class="card"><h2>Mesh link <button id="reconnect">Reconnect</button></h2><div class="grid" id="link"></div></div>
+<div class="card"><h2>Groups</h2><div id="groups"></div></div>
+<div class="card"><h2>Lights</h2><p id="msg"></p><div id="lights"></div></div>
+<div class="card"><h2>Scenes</h2><div class="scenes" id="scenes"></div></div>
+<div class="card"><h2>Heard on the radio <button id="survey">Listen</button></h2><div class="grid" id="heard"></div></div>
+<div class="card"><h2>Network <button id="refresh">Fetch from cloud</button></h2><div class="grid" id="network"></div></div>
+<div class="card"><h2>Service</h2><div class="grid" id="device"></div></div>
+<div class="card"><details id="raw"><summary>Raw unit states</summary><pre id="units"></pre></details></div>
+<div class="card"><h2>Errors</h2><pre id="errors"></pre></div>
+<div class="card"><h2>Log</h2><pre id="log"></pre></div>
+</main><script>
+const $=id=>document.getElementById(id);
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
+function rows(node,items){node.replaceChildren(...items.map(([k,v,c])=>{const d=el("div"),a=el("span",null,k),b=el("b",c||null,v===null||v===undefined?"-":String(v));d.append(a,b);return d}))}
+const dur=s=>{if(s===null||s===undefined)return"-";s=Math.max(0,Math.floor(s));const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+"d ":"")+(d||h?h+"h ":"")+m+"m "+s%60+"s"};
+const ago=s=>s===null||s===undefined?"never":dur(s)+" ago";
+const dbm=v=>v===null||v===undefined?"-":v+" dBm";
+const pct=b=>Math.round(b*100/255)+"%";
+const mb=k=>k===null||k===undefined?"-":(k/1024).toFixed(1)+" MB";
+const limit=()=>AbortSignal.timeout?AbortSignal.timeout(10000):undefined;
+const get=url=>fetch(url,{cache:"no-store",signal:limit()});
+async function post(url,done){
+ const m=$("msg");
+ try{const r=await fetch(url,{method:"POST",signal:limit()}),raw=(await r.text()).trim();let t=raw;try{const j=JSON.parse(raw);t=j.message||j.error||raw}catch(e){}
+  const sent=r.status===200&&done;
+  m.textContent=sent?done:t;m.className=sent||r.ok&&!done?"":r.ok?"warn":"bad"}
+ catch(e){m.textContent="the controller did not answer";m.className="bad"}
+}
+// A light, a group or All lights: On and Off when it takes commands (url), a slider when it dims.
+function ctlRow(rows,key,label,url,dims){
+ const row=el("div","row"),dot=el("span","dot"),name=el("div","name"),small=el("small"),rec={dot,small,range:null,until:0};
+ name.append(document.createTextNode(label+" "),small);row.append(dot,name);
+ if(url){
+  const ctl=el("div","ctl"),on=el("button",null,"On"),off=el("button",null,"Off");
+  on.onclick=()=>post(url+"&state=on",label+": on");
+  off.onclick=()=>post(url+"&state=off",label+": off");
+  ctl.append(on,off);row.append(ctl);
+ }
+ if(dims){
+  const range=rec.range=el("input"),hold=ms=>{rec.until=Date.now()+ms};
+  range.type="range";range.min=1;range.max=255;
+  range.onpointerdown=range.oninput=()=>hold(10000);
+  range.onpointerup=range.onpointercancel=()=>hold(4000);
+  range.onchange=()=>{hold(4000);post(url+"&state=on&brightness="+range.value,label+": "+pct(range.value))};
+  row.append(range);
+ }
+ rows.set(key,rec);
+ return row;
+}
+const slide=(r,b)=>{if(r.range&&b!==undefined&&Date.now()>r.until)r.range.value=Math.max(1,b)};
+let lightKey="";const lightRows=new Map();
+function lightRow(l){
+ const label=l.name+(l.channel>=0?" · channel "+(l.channel+1):"");
+ return ctlRow(lightRows,l.id+":"+l.channel,label,l.kind==="none"?null:"/api/light?id="+l.id+(l.channel>=0?"&ch="+l.channel:""),
+  l.kind==="dimmer"||l.kind==="channels");
+}
+function lights(list){
+ const key=list.map(l=>l.id+":"+l.channel).join(",");
+ if(key!==lightKey){lightKey=key;lightRows.clear();$("lights").replaceChildren(...list.map(lightRow))}
+ for(const l of list){
+  const r=lightRows.get(l.id+":"+l.channel);if(!r)continue;
+  r.dot.className="dot"+(l.kind==="none"?"":!l.reported||!l.online?" gone":l.on?" on":"");
+  r.small.textContent=(l.kind==="none"?"not a light":!l.reported?"no report yet":!l.online?"offline":(l.on?"on":"off")+(l.brightness!==undefined&&l.on?" "+pct(l.brightness):""))+(l.unconfirmed?" · no report of the last command":"")+" · "+l.model;
+  r.small.className=l.unconfirmed?"warn":"";
+  slide(r,l.brightness);
+ }
+}
+let groupKey="";const groupRows=new Map();
+function groups(list){
+ const key=list.map(g=>g.id+":"+g.dims+":"+g.name).join(",");
+ if(key!==groupKey){groupKey=key;groupRows.clear();
+  $("groups").replaceChildren(...list.map(g=>ctlRow(groupRows,String(g.id),g.name||"group "+g.id,"/api/group?id="+g.id,g.dims)))}
+ for(const g of list){
+  const r=groupRows.get(String(g.id));if(!r)continue;
+  r.dot.className="dot"+(!g.reported||!g.online?" gone":g.on?" on":"");
+  r.small.textContent=!g.lights?"no lights":!g.reported?"no report yet":!g.online?"offline":
+   g.on?g.lights_on+" of "+g.lights+" on"+(g.brightness!==undefined?" · "+pct(g.brightness):""):"off · "+g.lights+" lights";
+  slide(r,g.brightness);
+ }
+}
+let sceneKey="";
+function scenes(list){
+ const key=list.map(s=>s.id+s.name).join(",");if(key===sceneKey)return;sceneKey=key;
+ $("scenes").replaceChildren(...list.map(s=>{const b=el("button",null,s.name||("scene "+s.id));b.onclick=()=>post("/api/scene?id="+s.id,s.name+": recalled");return b}));
+}
+$("reconnect").onclick=()=>post("/api/reconnect");
+$("refresh").onclick=()=>post("/api/refresh");
+$("survey").onclick=()=>post("/api/survey");
+const req=r=>r?" · last "+r.interval_min_ms+"-"+r.interval_max_ms+" ms, latency "+r.latency+", "+r.timeout_ms+" ms timeout":"";
+const hex=v=>v.toString(16).padStart(2,"0");
+const kex=k=>(k.kex_form==="app"?"app form (67 bytes)":"casambi-bt form (66 bytes)")+(k.kex_locked?" · locked":" · until a session lasts");
+const burst=(b,m)=>!b?"-":b.first_ms===null?"no report":"first after "+b.first_ms+" ms · "+b.units+" of "+m+" units ("+b.online+" online) by "+b.ms+" ms";
+const via=k=>k.via===null?"-":(k.via_unit<0?"the network address":"unit "+k.via_unit+"'s own address")+" ("+k.via_reason+")"+(k.network_failures?" · "+k.network_failures+" failed in a row through the network address":"");
+let heardHold=0;$("heard").onpointerdown=()=>{heardHold=Date.now()+5000};
+function heard(list){
+ if(Date.now()<heardHold)return;
+ if(!list.length)return rows($("heard"),[["nothing yet","-"]]);
+ $("heard").replaceChildren(...list.map(a=>{
+  const d=el("div"),node=!a.network&&a.unit>=0,where=a.network?"the network address":"unit "+a.unit;
+  const v=dbm(a.rssi)+" · "+ago(a.age_s)+(a.connectable?" · connectable":a.network?" · not connectable":"")+(node?" · "+a.len+" B, protocol "+a.protocol:"")+
+   (a.candidate?" · candidate":"")+(a.cooling_s!==null?" · cooling "+dur(a.cooling_s):"")+(a.distrusted?" · not trusted":"");
+  d.append(el("span",null,a.network?"network "+a.address:a.unit<0?"network data from "+a.address:(a.name||"unit "+a.unit)+" ("+a.unit+")"),
+   el("b",a.distrusted||a.cooling_s!==null||a.network&&!a.connectable?"warn":a.candidate?"ok":null,v));
+  if(a.network||node&&a.len>=23&&a.protocol>=10){
+   const b=el("button",null,"Connect via");
+   b.onclick=()=>{if(confirm("End the session and connect via "+where+"?"))post("/api/connect?via="+(a.network?"network":a.unit))};
+   d.append(b);
+  }
+  return d}));
+}
+const node=n=>!n?"-":"version "+hex(n.version)+" · mtu "+n.mtu+" · flags "+n.flags.toString(16).padStart(4,"0")+" · "+n.bytes+" bytes";
+const secs=ms=>(ms/1000).toFixed(1)+" s";
+const drops=k=>k.drops_timeout+" supervision timeout, "+k.drops_closed+" closed by the gateway, "+k.drops_desync+" desynchronised, "+k.drops_other+" other"+(k.last_reconnect_ms?" · last back in "+secs(k.last_reconnect_ms):"");
+const confirmed=c=>c.confirmed+" · last "+c.last_latency_ms+" ms · max "+c.max_latency_ms+" ms"+(c.unconfirmed?" · "+c.unconfirmed+" unconfirmed":"")+" · no-op "+c.noop_reported+" reported, "+c.noop_silent+" silent"+(c.confirm_dropped?" · "+c.confirm_dropped+" pushed out":"");
+const config=c=>!c?"-":c.bytes+" bytes"+(c.head!==null?" · type bytes "+hex(c.head>>8)+" "+hex(c.head&255):"");
+const auth=a=>!a?"-":(a.code===5?"authenticated (answer 05"+(a.role!==null?", role "+a.role+", inferred":"")+")":(a.code===null?"empty answer":"answer "+hex(a.code))+": unexpected, continuing")+(a.bytes!==34?" · "+a.bytes+" bytes":"");
+async function status(){
+ let why="unreachable";
+ try{
+  const r=await get("/api/status");
+  if(!r.ok){why=(await r.text()).trim()||why;throw 0}
+  const s=await r.json(),k=s.link,n=s.network,d=s.device,g=s.heard.find(a=>a.network);
+  rows($("link"),[["state",k.phase,k.ready?"ok":"warn"],["via",via(k),k.network_failures?"warn":""],["serving unit",k.gateway_unit<0?"-":(k.gateway_name||"unit")+" (unit "+k.gateway_unit+")"],
+   ["node info",node(k.node)],["authentication",auth(k.auth),k.auth&&(k.auth.code!==5||k.auth.bytes!==34)?"warn":""],["key exchange",kex(k)],
+   ["signal","link "+dbm(k.link_rssi)+" · settled "+dbm(k.settled_rssi)+" · advert when chosen "+dbm(k.via_advert_rssi)+" · network address "+dbm(k.gateway_rssi)+(g?", heard "+ago(g.age_s):"")],
+   ["state burst",burst(k.burst,n.units)],
+   ["session",k.ready?dur(k.session_s)+" · last valid packet "+ago(k.valid_rx_age_s):"-"],["longest silence",secs(k.longest_gap_ms)],["longest session",dur(k.longest_s)],
+   ["connection",k.interval_ms?k.interval_ms+" ms interval · "+k.supervision_ms+" ms timeout · mtu "+k.mtu:"-"],
+   ["gateway requests",k.param_requests+req(k.param_request)],
+   ["attempts / sessions",k.attempts+" / "+k.sessions+(k.failures?" · "+k.failures+" failed":""),k.failures?"warn":""],["last failure",k.last_failure||"-"],
+   ["drops",drops(k),k.drops?"warn":""],["last disconnect",k.last_disconnect||"-"],
+   ["commands confirmed",confirmed(k.confirm),k.confirm.unconfirmed?"warn":""],["writes","last "+k.last_write_ms+" ms · max "+k.max_write_ms+" ms",k.max_write_ms>300?"warn":""],
+   ["packets","in "+k.packets_in+" · out "+k.packets_out+" · bad "+k.bad_packets,k.bad_packets?"warn":""],
+   ["switch packets",k.switch_packets+" · frames "+k.switch_frames+" ("+k.switch_copies+" copies) · client frames "+k.client_frames],["network config packet",config(k.config)],
+   ["held commands",k.pending+(k.pending_dropped?" ("+k.pending_dropped+" dropped)":"")]]);
+  groups(s.groups);lights(s.lights);scenes(s.scenes);
+  $("survey").textContent=k.surveying?"Listening…":"Listen";$("survey").disabled=k.surveying;
+  heard(s.heard);
+  rows($("network"),[["name",n.name||"-"],["advertised id",n.id_is_address?"its address":"not its address: units matched on the advertised id"],["revision",n.revision],["protocol",n.protocol],["units",n.units],["groups",n.groups+(n.groups_skipped?" · "+n.groups_skipped+" skipped (past 32, or an id outside 1-255 or taken)":""),n.groups_skipped?"warn":""],["cloud",n.cloud,/fail|refus|unus|gone|knows/.test(n.cloud)?"bad":""],["fetched",ago(n.cloud_age_s)]]);
+  const a=d.adapter,q=d.mqtt;
+  rows($("device"),[["build",d.build],["uptime",dur(d.uptime_s)+" · since "+d.started],["restart cause",d.restart_cause||"-"],
+   ["memory",mb(d.rss_kb)+" · Python "+d.python+" · pid "+d.pid],
+   ["adapter","hci"+a.dev+(a.address===null?" not open":" "+a.address+" · HCI "+a.hci_version+" · "+a.acl_buffers+" ACL buffers of "+a.acl_mtu+" B")+(a.hci_errors?" · reopened "+a.hci_errors+" times":""),a.address===null?"bad":a.hci_errors?"warn":""],
+   ["mqtt",!q.enabled?"off":q.state+" · last publish "+ago(q.publish_age_s)+" · "+q.reconnects+" reconnects",!q.enabled?"":q.connected?"ok":"warn"],["errors logged",d.errors_logged,d.errors_logged?"warn":""]]);
+  $("stale").textContent="updated "+new Date().toLocaleTimeString();$("stale").className="";
+  return d;
+ }catch(e){$("stale").textContent=why;$("stale").className="warn"}
+}
+const hx=v=>v===null?"-":hex(v);
+function unitLine(u){
+ const parts=[u.id+" "+u.name,u.model||"no fixture",u.controls||"-"];
+ if(!u.reported)parts.push("no report");
+ else parts.push(ago(u.report_age_s)+(u.online?" · online":" · offline"),"flags "+hx(u.flags)+" prio "+u.priority+" con "+hx(u.con)+" sid "+(u.sid===null?"-":u.sid)+" extra "+hx(u.extra),"state "+u.state);
+ if(u.battery_raw!==null)parts.push("battery "+(u.battery===null?"no reading":u.battery+"%")+" (raw "+u.battery_raw+", read "+ago(u.report_age_s)+")");
+ if(u.overheat!==null)parts.push("overheat "+u.overheat);
+ if(u.unconfirmed)parts.push("no report of the last command");
+ return parts.join(" · ");
+}
+async function units(){
+ try{const r=await get("/api/units"),p=$("units");if(!r.ok){p.textContent=(await r.text()).trim();return}
+  const s=await r.json(),top=p.scrollTop;p.textContent=s.units.map(unitLine).join("\n")||"(no units)";p.scrollTop=top}
+ catch(e){$("units").textContent="the controller did not answer"}
+}
+$("raw").ontoggle=()=>{if($("raw").open)units()};
+async function text(url,id){
+ try{const r=await get(url);if(!r.ok)return false;const t=await r.text(),p=$(id),end=p.scrollTop+p.clientHeight>=p.scrollHeight-4;p.textContent=t||"(none)";if(end)p.scrollTop=p.scrollHeight;return true}
+ catch(e){return false}
+}
+let ticks=0,errorsShown=-1,uptime=0;
+async function tick(){
+ try{
+  if(document.hidden)return;
+  const d=await status();
+  if(d){
+   if(d.uptime_s<uptime)errorsShown=-1;
+   uptime=d.uptime_s;
+   if(d.errors_logged!==errorsShown&&await text("/errors","errors"))errorsShown=d.errors_logged;
+  }
+  if(ticks++%2===0)await text("/log","log");
+  if($("raw").open)await units();
+ }finally{setTimeout(tick,3000)}
+}
+tick();
+</script></body></html>

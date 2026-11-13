@@ -1,0 +1,68 @@
+"""Settings from the environment (.env through compose). Credentials are read here and nowhere
+else, and never logged."""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+_ADDRESS = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
+
+
+@dataclass(frozen=True)
+class Config:
+    casambi_address: str  # lower case, colons
+    casambi_password: str = field(repr=False)
+    hci_dev: int = 0
+    http_port: int = 8097
+    http_bind: str = "0.0.0.0"
+    http_extra_hosts: tuple[str, ...] = ()
+    mqtt_host: str = ""
+    mqtt_port: int = 1883
+    mqtt_user: str = ""
+    mqtt_password: str = field(default="", repr=False)
+    state_dir: Path = Path("/state")
+    build: str = "unknown"
+
+    @property
+    def mqtt_enabled(self) -> bool:
+        return bool(self.mqtt_host)
+
+
+def from_env(env: dict[str, str] | None = None) -> Config:
+    """Raises ValueError naming the setting that is missing or malformed."""
+    e = dict(os.environ) if env is None else env
+    address = e.get("CASAMBI_ADDRESS", "").strip()
+    if not _ADDRESS.match(address):
+        raise ValueError(
+            "CASAMBI_ADDRESS must be the network's Bluetooth address, six colon-separated hex bytes"
+        )
+    password = e.get("CASAMBI_PASSWORD", "")
+    if not password:
+        raise ValueError("CASAMBI_PASSWORD is empty")
+
+    def number(name: str, default: int) -> int:
+        raw = e.get(name, "").strip()
+        if not raw:
+            return default
+        if not raw.isdigit():
+            raise ValueError(f"{name} must be a number")
+        return int(raw)
+
+    extra = tuple(h.strip().lower() for h in e.get("HTTP_EXTRA_HOSTS", "").split(",") if h.strip())
+    return Config(
+        casambi_address=address.lower(),
+        casambi_password=password,
+        hci_dev=number("HCI_DEV", 0),
+        http_port=number("HTTP_PORT", 8097),
+        http_bind=e.get("HTTP_BIND", "0.0.0.0").strip() or "0.0.0.0",
+        http_extra_hosts=extra,
+        mqtt_host=e.get("MQTT_HOST", "").strip(),
+        mqtt_port=number("MQTT_PORT", 1883),
+        mqtt_user=e.get("MQTT_USER", ""),
+        mqtt_password=e.get("MQTT_PASSWORD", ""),
+        state_dir=Path(e.get("STATE_DIR", "/state")),
+        build=e.get("CASAMBI_BUILD", "unknown"),
+    )

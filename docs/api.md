@@ -1,0 +1,222 @@
+# The HTTP API
+
+The service answers on `HTTP_PORT` (8097 by default) of the host it runs on, `http://<HOST>:8097/`.
+The page at `/` is for people; everything under it is for scripts and agents. The service serves
+its own machine-readable description:
+
+- `GET /api` lists every endpoint with a one-line summary.
+- `GET /openapi.json` is the full OpenAPI 3.0 description, with parameters and reply shapes.
+  The page links it with `<link rel="service-desc">`.
+
+`src/casambi_bridge/api_routes.py` and `src/casambi_bridge/openapi.py` are the source of both, and
+`tests/test_api.py` holds them and `src/casambi_bridge/web.py` to the same list of routes.
+
+## Ground rules
+
+- **Name the host by its own name.** The `Host` must be one of the host's IP addresses, its
+  hostname bare or with `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain`,
+  `localhost`, `127.0.0.1`, `[::1]`, or a name listed in `HTTP_EXTRA_HOSTS` (any port). Anything
+  else gets a plain-text 403: that is what stops a DNS-rebinding page from reading the API.
+- **No authentication.** Anything on the local network can read and act. A browser `POST` from
+  another origin gets a JSON 403.
+- **JSON everywhere** except `/`, `/log`, `/errors` and the plain-text 403. Light state and
+  measurements that do not exist yet are `null`, not `0`: a light that has not reported has no
+  brightness, and an unheard RSSI is `null`. A few fields use a sentinel instead:
+  `link.gateway_unit` is `-1` when unknown, `link.via_unit` is `-1` for the network address and `-2`
+  for none, `heard[].unit` is `-1` for the network's own advertisement. Link figures (`session_s`,
+  `mtu`, `interval_ms`, ...) read `0` while the link is down, and the latency counters `0` before
+  the first confirmation.
+- **Each request on its own thread.** Poll every second or two, not in a tight loop. A client
+  silent for 30 s, mid-request or mid-reply, is dropped. A request that fails inside the service
+  answers 500 `{"ok": false, "error": ...}` and logs why under Errors.
+- **What the replies carry is private.** Unit and scene names, addresses and the adapter's address
+  come back in plain text. Never paste a reply into an issue, a commit or a tracked file without
+  scrubbing it ([RULE 0](../CLAUDE.md)).
+
+## Reading
+
+| Endpoint | What it gives |
+|----------|---------------|
+| `GET /api/health` | `{ok, phase, ready, uptime_s, network, build}`: cheap liveness for the host's health monitor. Always 200 while the server runs; `network` says a network is loaded, `phase` is `link.phase` |
+| `GET /api/status` | The live picture: `link` (phase, target, handshake, RSSI, counters, drops by reason, confirmation counts), `heard[]` (every advertiser), `answerers[]` (other devices that answered an active survey), `network`, `lights[]`, `groups[]`, `scenes[]`, `device` (the service) |
+| `GET /api/units` | `{units: [...]}`: every unit, light or not, with raw state bytes, flags, priority (`priority_name`), condition (`con`, `condition`, `problem`), active scene (`sid`), battery, overheat, report age |
+| `GET /api/network` | The network's structure: units with their fixture, kind, channels and control layout; groups with their members; scenes. Never its keys or its id |
+| `GET /api/commands` | `{commands: [...]}`: the last 64 commands and what became of each; `?ticket=N` for one |
+| `GET /api/log` | The log as JSON lines; `?since=N` for newer lines only; `?errors=1` for the fault ring |
+| `GET /api/debug` | Everything in one document, for a bug report (below) |
+| `GET /log`, `GET /errors` | The same rings as plain text |
+
+`link.phase` is one of `idle`, `scanning`, `connecting`, `handshake`, `reading the state burst`,
+`ready`, `waiting to retry`, `paused`. Commands go out only in `ready` (`link.ready`).
+`link.auth` is the last authentication answer: its first byte (`code`), length, the access `role`
+granted and its name (`access`: `denied`, `user`, `manager`, `admin`), and `gateway_proof`:
+`matched` or `mismatched` against the network key (`docs/protocol.md`), `null` when the answer
+carried none.
+
+`device` describes the service: `build`, `started` (UTC), `uptime_s`, `pid`, `rss_kb` (resident
+memory), `python`, `restart_cause` (below), `boot_id`, `p256_self_test`, `address_ok`,
+`network_loaded`, `network_current` (the stored network is in this version's format; false until
+the one full fetch that brings it up to date), `mqtt` (`enabled`, `connected`, `state`,
+`publish_age_s`, `reconnects`; `connected` is `null` and `state` is `off` while MQTT is disabled),
+`adapter` (`dev`, the HCI index; `address`, `hci_version`, `manufacturer`, `acl_mtu`, `acl_buffers`,
+all `null` until the adapter is open; `hci_errors`, failures that reopened it) and `errors_logged`.
+
+### Following the log
+
+Every line has a `seq`, and every reply the `boot` it came from. Pass the reply's `next` as
+`since=` and its `boot` as `boot=` on the following call to read only what is new:
+
+```sh
+next=0 boot=0
+while sleep 2; do
+  r=$(curl -s "http://<HOST>:8097/api/log?since=$next&boot=$boot") || continue
+  echo "$r" | jq -r '.lines[] | "\(.uptime_s)s \(.text)"'
+  n=$(echo "$r" | jq -e .next) && b=$(echo "$r" | jq -e .boot) && next=$n boot=$b
+done
+```
+
+A line repeated back to back is collapsed into one with a count, and moves to a new `seq`, so a
+repeat comes back with its new `repeats`. `gap: true` means lines after your `since` left the ring
+before you read them; the log holds 512 lines and the fault ring 64. `restarted: true` means the
+service restarted since your last call (your `boot` differs, or your `since` is past every line),
+and the lines start over from the oldest held. The sequence numbers start again at every start, so
+pass `boot=`: without it, a restart that logged more lines than your `since` goes unnoticed.
+
+### The debug document
+
+`GET /api/debug` is one document:
+
+| Section | Contents |
+|---------|----------|
+| `device` | As in `/api/status` |
+| `settings` | `link`: what this build asks of the link (interval, supervision, MTU, scan and survey times, timeouts, backoff); `policy`: settle, network-first and cool-down constants; `commands`: hold, confirmation and journal sizes; `log`: ring sizes |
+| `status`, `network` | As their endpoints |
+| `units`, `commands` | The arrays `/api/units` and `/api/commands` carry |
+| `log`, `errors` | Both rings, as `/api/log` returns them from the start |
+
+**`restart_cause`** names a restart the service did on purpose: `asked for over the web API`,
+`the first network was fetched`, `the network changed in the cloud`, `the stored network was
+refreshed for this version` or `the radio thread stalled`. It is `null` after anything else: the
+container or the host restarted, or the process crashed (`docker inspect` and the container's log
+say which).
+
+## Acting
+
+| Endpoint | Parameters |
+|----------|------------|
+| `POST /api/light` | `id` (unit), `state=on\|off`, optional `brightness` 0–255, optional `ch` for one channel of a multi-channel unit |
+| `POST /api/group` | `id` (group id) or `id=all`, `state`, optional `brightness` |
+| `POST /api/scene` | `id` |
+| `POST /api/reconnect` | none: end the Bluetooth session and start over |
+| `POST /api/connect` | `via=<unit id>` heard as a node, or `via=network` |
+| `POST /api/survey` | optional `active=1`: listen for every advertiser for a few seconds (`settings.link.survey_ms`), beside the session or on the next attempt; read `heard[]` after. Active, it sends each a scan request and counts the answers (below) |
+| `POST /api/refresh` | none: ask for the network from the Casambi cloud on the next check (not within 10 s of the last). A changed network restarts the service to load it |
+| `POST /api/probe` | `via=<unit id>\|network` or `address=` (with `type=public\|random`), and optional connection parameters (below) |
+| `POST /api/radio` | `sessions`, 0 or 1 (below) |
+| `POST /api/restart` | none (below) |
+
+Parameters go in the query string. Light, group and scene commands reply
+
+```json
+{"ok": true, "ticket": 42, "state": "sent", "message": "sent"}
+```
+
+with 200 `sent` while the link is up, or 202 `held` (the link is down) or `settling` (it is back,
+and the units' first reports are being read, 4 s at most). The other actions reply 202 with
+`"ticket": null` (`POST /api/radio`: 200). A refusal is `{"ok": false, "ticket": null, "error":
+"..."}` with 400 (bad parameter), 403 (another origin), 404 (no such light, group, scene or
+ticket), 409 (a probe is already waiting) or 503 (not taken: the queue was full, or the radio
+thread never started). A 503 carries the refused command's ticket.
+
+### Does a unit hear the adapter?
+
+`POST /api/survey?active=1` sends every advertiser a scan request, which changes nothing on a
+unit. After it, `heard[].scan_responses` counts each unit's answers, `link.scan_responses_units`
+and `link.scan_responses_other` the totals from this network and from every other device, and
+the log sums it up. A connectable advertisement must be answered, so a unit that answers proves
+it hears the adapter. Units heard loudly that never answer, while other devices do, are not
+hearing it, and a connection request then fails the same way (HCI status `0x3e`, "the connection
+was never established"). All of them are `null` until an active survey has run, and again after a
+passive one. `answerers[]` lists up to 12 devices outside the network that answered (address,
+type, RSSI, count, company id, name), strongest first: a control to probe.
+
+### Does a link form?
+
+`POST /api/probe` dials one address, notes whether the link formed and whether it held for
+`hold_ms` (3000), and hangs up. Nothing is read or written over the link, so no light changes. It
+runs at once while the link is down, after the session otherwise. Every parameter is optional and
+in Bluetooth's own units; one left out is the service's own: `interval_min` and `interval_max`
+(1.25 ms), `latency`, `timeout` (10 ms), `scan_interval` and `scan_window` (0.625 ms).
+`link.probe` in `/api/status` carries the result: `error` (hex: the HCI status when it did not
+connect, else the disconnect reason if it dropped), `ms`, and the interval, latency and timeout the
+link settled on; the log says it in a line. A probe that links where the session's dial does not
+points at the parameters; one that fails the same way points elsewhere. One waits at a time: a
+second answers 409.
+
+`repeat=N` (1-50) dials N times in a row and counts the links: `link.probe` carries `tries`,
+`links` and `outcomes`, a letter a dial (`L` linked, `x` never established, `t` timed out, `?`
+other).
+
+### Test settings
+
+`POST /api/radio?sessions=0` ends the session and dials none, so probes run at once; set it back
+to 1 after. It is not kept across restarts. `link.radio` shows it. An engine that cannot apply it
+answers 503 with the reason.
+
+### Did the light change?
+
+`sent` means the command was handed to the radio thread while the link was up, not that the light
+changed. `held` means it waits for the link, 15 s at most. Either way, follow the ticket to a
+final outcome:
+
+```sh
+r=$(curl -s -X POST "http://<HOST>:8097/api/light?id=12&state=on&brightness=128")
+t=$(echo "$r" | jq -e .ticket) || { echo "$r"; exit 1; }
+for i in $(seq 60); do
+  r=$(curl -s "http://<HOST>:8097/api/commands?ticket=$t")
+  [ "$(echo "$r" | jq '.final == true or .ok == false')" = true ] && break
+  sleep 0.5
+done
+echo "$r" | jq '{outcome, latency_ms, tracked, reached, error}'
+```
+
+| `outcome` | Final | Meaning |
+|-----------|-------|---------|
+| `held` | no | Waiting for the link, the units' first reports after a reconnect, or its turn |
+| `awaiting` | no | Written; waiting for the target's own state report, 2 s at most |
+| `confirmed` | yes | Every tracked unit reported the commanded state or was already in it; `latency_ms` is write to the last report |
+| `already` | yes | Written, but every tracked unit already showed that state |
+| `partial` | yes | A group: `reached` of `tracked` members showed it. Each member that missed and that no newer command or scene has named since gets its own command (`children`), with its own ticket naming this one as `parent` |
+| `unconfirmed` | yes | A light: no matching report within 2 s; the page marks it |
+| `sent` | yes | Written with nothing to check it against: a scene, or units offline by their last report |
+| `superseded` | yes | Replaced before it was written by a newer command for the same light, or by a group or All command covering it |
+| `replaced` | yes | Written, then a newer command took over the units it was still waiting for; `reached` counts the ones that had shown it |
+| `expired` | yes | Held for 15 s without the link coming back (judged within a few seconds of that) |
+| `overflow` | yes | Pushed out of a full queue, or, for a single light, out of the full confirmation table |
+| `session_ended` | yes | Written, but the session ended before the reports |
+| `invalid` | yes | Named nothing this network has |
+| `refused` | yes | Never taken: the queue was full, or the radio thread never started |
+
+Only `confirmed` and `already` mean the light was seen in that state. `children` also counts the
+on/off-only lights a group switches off one by one, whatever the group's outcome. Home
+Assistant's commands appear here too, with `source: mqtt`. The journal keeps 64; when full it
+drops finished commands from Home Assistant and group members first, then unfinished ones, and an
+API ticket last.
+
+### Restarting
+
+`POST /api/restart` answers 202 and the service restarts within a second. The Bluetooth
+session is ended first, so the unit frees its connection slot at once rather than after a
+supervision timeout; that can take a few seconds on a poor link, 8 s at most. The process then
+exits and the container's restart policy starts it again. When it is back, `device.restart_cause`
+reads `asked for over the web API` and `/api/log` answers `restarted: true` to the old `boot`.
+
+## For an agent
+
+1. `GET /api` (or `/openapi.json`) to learn the endpoints, `GET /api/network` to learn the units,
+   groups and scenes, and `GET /api/status` for the state.
+2. Before testing the link, note `link.sessions`, `link.drops` and the `drops_*` counters, then
+   read the change.
+3. Act only as this repository's `CLAUDE.md` allows (RULE 1), and follow every ticket to a final
+   outcome rather than trusting `sent`.
+4. Follow `/api/log?since=` while you work, and read `GET /api/debug` when something looks wrong.

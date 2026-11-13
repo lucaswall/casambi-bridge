@@ -1,0 +1,25 @@
+# Run from the deploy tree (make deploy), never from a working copy.
+services:
+  casambi-bridge:
+    build:
+      context: .
+      args:
+        BUILD: ${CASAMBI_BUILD:-unknown}
+    image: casambi-bridge:local
+    container_name: casambi-bridge
+    # The HCI user channel is a Bluetooth socket in the host's network namespace, and the page is
+    # served on the host's own addresses.
+    network_mode: host
+    cap_add: [NET_ADMIN, NET_RAW]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      STATE_DIR: /state
+    volumes:
+      - ${STATE_DIR_HOST:?set STATE_DIR_HOST in .env}:/state
+    mem_limit: 256m
+    # Long enough to end the Bluetooth session cleanly on SIGTERM.
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2"}

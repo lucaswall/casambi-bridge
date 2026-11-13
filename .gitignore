@@ -1,0 +1,27 @@
+# Site-specific everything: real addresses, credentials, the network document, personal notes.
+# See RULE 0 in CLAUDE.md.
+local/*
+!local/README.md
+
+# Credentials, including the Casambi network's address and password. .env.example is the
+# committed half and carries placeholders only.
+.env
+
+# Private agent context: the infrastructure detail RULE 0 keeps out of the tree. Never `git add -f`.
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+
+# Editors, macOS
+.vscode/
+.idea/
+.DS_Store
