@@ -13,7 +13,7 @@ from casambi_bridge.advert_table import AdvSlot
 from casambi_bridge.casambi_model import Control, ControlType, FixtureType, Network, Unit
 from casambi_bridge.casambi_protocol import MIN_PROTOCOL
 from casambi_bridge.connect_policy import NODE_ADVERT_LEN, End, Via
-from casambi_bridge.hci import Link
+from casambi_bridge.hci import HciError, Link
 
 DIMMER = FixtureType(id=1, model="Dim", state_len=1, control=[Control(ControlType.Dimmer, 0, 8, 255, False)])
 
@@ -21,8 +21,14 @@ DIMMER = FixtureType(id=1, model="Dim", state_len=1, control=[Control(ControlTyp
 class FakeHci:
     """What the standby asks of the adapter, with no radio behind it."""
 
-    def __init__(self) -> None:
-        self.sock = object()
+    def __init__(self, dev: int = 0, opened: bool = True) -> None:
+        self.dev = dev
+        self.sock: object | None = object() if opened else None
+        self.address = f"00:00:5e:00:53:a{dev}"
+        self.hci_version, self.manufacturer, self.acl_mtu, self.acl_buffers = 10, 2, 251, 3
+        self.opens = 0
+        self.fail_open = False
+        self.pumps = 0
         self.scanning = False
         self.scans = 0
         self.on_wait: Any = None
@@ -57,6 +63,19 @@ class FakeHci:
 
     def read_rssi(self, link: Link) -> int:
         return -70
+
+    def open(self) -> None:
+        self.opens += 1
+        if self.fail_open:
+            raise HciError(f"hci{self.dev}: No such device")
+        self.sock = object()
+
+    def close(self) -> None:
+        self.sock, self.scanning = None, False
+
+    def pump(self, timeout: float) -> bool:
+        self.pumps += 1
+        return False
 
 
 def network() -> Network:
@@ -258,8 +277,6 @@ def test_a_survey_takes_the_scan_from_a_search() -> None:
 
 
 def test_close_ends_off_even_when_the_adapter_fails() -> None:
-    from casambi_bridge.hci import HciError
-
     e = engine()
     sb = e.standby
     assert sb is not None
@@ -338,3 +355,127 @@ def test_the_setup_gives_way_when_the_main_link_drops(monkeypatch: pytest.Monkey
     assert sb.state == "waiting" and 20 not in sb.avoid and 20 not in sb.fails  # not the unit's fault
     assert "the main link dropped" in e.stats_copy().standby_last
     assert e.stats_copy().standby_failures == 0
+
+
+# --- a second adapter --------------------------------------------------------------------------
+
+
+def with_second_adapter() -> tuple[mesh._Engine, FakeHci]:
+    e = engine()
+    assert e.standby is not None
+    second = FakeHci(dev=1, opened=False)
+    e.standby.spare = second  # type: ignore[assignment]
+    e.ready_since = (mesh.millis() - mesh.STANDBY_AFTER_MS - 1) & 0xFFFFFFFF
+    return e, second
+
+
+def test_with_a_second_adapter_the_standby_searches_and_dials_on_it() -> None:
+    e, second = with_second_adapter()
+    sb = e.standby
+    assert sb is not None
+    sb.tick()
+    assert sb.state == "searching" and second.opens == 1 and second.scanning
+    assert not e.hci.scanning  # type: ignore[attr-defined]  # the main adapter carries the session alone
+    heard(e, 20, -76)  # heard on either adapter, into the one table
+    sb.tick()
+    assert second.dialled == ["00:00:5e:00:53:14"] and e.hci.dialled == []  # type: ignore[attr-defined]
+    assert second.pumps > 0  # read between the main session's passes
+    assert e.stats_copy().standby_dev == 1
+    assert mesh.Adapter(1, second.address, 10, 2, 251, 3, 0) == e.adapter_of(1)
+
+
+def test_a_second_adapter_that_will_not_open_leaves_the_standby_on_the_main_one() -> None:
+    e, second = with_second_adapter()
+    sb = e.standby
+    assert sb is not None
+    second.fail_open = True
+    sb.tick()
+    assert sb.state == "searching" and e.hci.scanning and second.sock is None  # type: ignore[attr-defined]
+    assert e.stats_copy().standby_dev == 0 and e.adapter_of(1).hci_errors == 1
+
+
+def test_a_failing_second_adapter_ends_the_standby_never_the_main_session() -> None:
+    e, second = with_second_adapter()
+    sb = e.standby
+    assert sb is not None
+    sb.tick()
+    heard(e, 20, -76)
+    sb.tick()
+    assert sb.state == "dialling"
+
+    def gone() -> None:
+        raise HciError("read from hci1: No such device")
+
+    second.connect_poll = gone  # type: ignore[assignment,method-assign]
+    sb.tick()  # does not raise: the main session carries on
+    assert sb.state == "waiting" and second.sock is None and e.adapter_of(1).hci_errors == 1
+    assert "second adapter" in e.stats_copy().standby_last
+    sb.retry_from = (mesh.millis() - mesh.STANDBY_RETRY_MS[-1] - 1) & 0xFFFFFFFF
+    sb.tick()  # too soon to reopen it: the next standby shares the main adapter
+    assert sb.state == "searching" and e.hci.scanning and second.opens == 1  # type: ignore[attr-defined]
+
+
+def test_a_takeover_from_the_second_adapter_swaps_the_adapters() -> None:
+    e, second = with_second_adapter()
+    sb = e.standby
+    assert sb is not None
+    first = e.hci
+    sb.tick()  # searching on the second adapter, now open
+    heard(e, 20, -76)
+    sb.tick()
+    e.link = Link(0x40, "00:00:5e:00:53:2b", 30, 0, 400)
+    e.link.lost, e.link.reason = True, 0x08
+    c = mesh._Engine(e.net, e.address, role="standby ")
+    c.hci = second  # type: ignore[assignment]
+    c.link = Link(0x41, "00:00:5e:00:53:14", 30, 0, 400)
+    c.ready_since = mesh.millis()
+    sb.e, sb.via, sb.state = c, Via(bytes(6), 1, 20), "up"
+    e.promote(End.Dropped)
+    assert e.hci is second and sb.spare is first and e.link is c.link
+    e.ready_since = (mesh.millis() - mesh.STANDBY_AFTER_MS - 1) & 0xFFFFFFFF
+    sb.tick()  # the next standby goes on the adapter the main session left
+    assert sb.state == "searching" and first.scanning and not second.scanning  # type: ignore[attr-defined]
+    assert e.stats_copy().standby_dev == 0
+
+
+def test_a_setup_on_the_second_adapter_keeps_reading_the_main_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    e = standby_setup(monkeypatch, 20)
+    sb = e.standby
+    assert sb is not None
+    second = FakeHci(dev=1, opened=False)
+    sb.spare = second  # type: ignore[assignment]
+    monkeypatch.setattr(mesh._Engine, "settle", lambda self: sb.keep_main())  # as the setup's waits do
+    e.ready_since = (mesh.millis() - mesh.STANDBY_AFTER_MS - 1) & 0xFFFFFFFF
+    sb.tick()
+    heard(e, 20, -76)
+    sb.tick()
+    second.connect_result = (Link(0x41, "00:00:5e:00:53:14", 30, 0, 400), 0)
+    sb.tick()
+    assert sb.state == "up" and sb.e is not None and sb.e.hci is second
+    assert e.hci.pumps > 0  # type: ignore[attr-defined]
+    assert second.on_wait == e.beat  # restored after the setup
+    assert e.hci.on_wait is None  # type: ignore[attr-defined]  # the main adapter's left alone
+
+
+def test_the_main_adapter_failing_during_a_setup_on_the_second_ends_the_main_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    e = standby_setup(monkeypatch, 20)
+    sb = e.standby
+    assert sb is not None
+    second = FakeHci(dev=1, opened=False)
+    sb.spare = second  # type: ignore[assignment]
+    monkeypatch.setattr(mesh._Engine, "settle", lambda self: sb.keep_main())
+    e.ready_since = (mesh.millis() - mesh.STANDBY_AFTER_MS - 1) & 0xFFFFFFFF
+    sb.tick()
+    heard(e, 20, -76)
+    sb.tick()
+
+    def gone(timeout: float) -> bool:
+        raise HciError("read from hci0: No such device")
+
+    e.hci.pump = gone  # type: ignore[method-assign]
+    second.connect_result = (Link(0x41, "00:00:5e:00:53:14", 30, 0, 400), 0)
+    with pytest.raises(HciError, match="hci0"):
+        sb.tick()  # raised for the main session's own handling
+    assert sb.state == "waiting" and sb.e is None and e.adapter_of(1).hci_errors == 0

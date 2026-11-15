@@ -122,6 +122,7 @@ class Radio:
             "advertisers": lambda: [],
             "answerers": lambda: [],
             "adapter": lambda: m.Adapter(dev=0, address="00:00:5e:00:53:02", hci_version=9),
+            "second_adapter": lambda: None,
             "settings": lambda: m.Settings(),
             "commands": lambda: [],
             "command": lambda ticket: None,
@@ -325,6 +326,7 @@ def test_status_has_every_part_and_the_service_as_device(port: int) -> None:
     assert s["link"]["phase"] == "idle" and s["link"]["via"] is None and s["link"]["probe"] is None
     assert s["link"]["radio"] == {"sessions": True, "standby": True}
     assert s["link"]["standby"]["state"] == "off" and s["link"]["promotions"] == 0
+    assert s["link"]["standby"]["adapter"] is None and s["device"]["second_adapter"] is None
     assert s["network"]["units"] == 2 and s["network"]["cloud_age_s"] is None
     lamp, switch = s["lights"]
     assert lamp["name"] == "Lamp" and lamp["kind"] == "dimmer" and lamp["on"] and lamp["brightness"] == 128

@@ -389,6 +389,7 @@ def _link(s: mesh.Stats, names: dict[int, str]) -> Json:
             "unit": _or_null(s.standby_unit >= 0, s.standby_unit),
             "unit_name": names.get(s.standby_unit) if s.standby_unit >= 0 else None,
             "rssi": _or_null(s.standby_rssi != 0, s.standby_rssi),
+            "adapter": _or_null(s.standby_dev >= 0, s.standby_dev),
             "session_s": s.standby_session_ms // 1000 if s.standby_state == "up" else None,
             "dials": s.standby_dials,
             "failures": s.standby_failures,
@@ -547,10 +548,22 @@ def _rss_kb() -> int | None:
     return None
 
 
+def _adapter(a: mesh.Adapter) -> Json:
+    opened = bool(a.address)
+    return {
+        "dev": a.dev,
+        "address": _or_null(opened, a.address),
+        "hci_version": _or_null(opened, a.hci_version),
+        "manufacturer": _or_null(opened, a.manufacturer),
+        "acl_mtu": _or_null(opened, a.acl_mtu),
+        "acl_buffers": _or_null(opened, a.acl_buffers),
+        "hci_errors": a.hci_errors,
+    }
+
+
 def _device() -> Json:
     facts = _hook().facts()
-    a = mesh.adapter()
-    opened = bool(a.address)
+    second = mesh.second_adapter()
     return {
         "build": _cfg.build,
         "started": datetime.fromtimestamp(_hook().started_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -565,15 +578,8 @@ def _device() -> Json:
         "network_loaded": facts.network_loaded,
         "network_current": facts.network_current,
         "mqtt": _mqtt(),
-        "adapter": {
-            "dev": a.dev,
-            "address": _or_null(opened, a.address),
-            "hci_version": _or_null(opened, a.hci_version),
-            "manufacturer": _or_null(opened, a.manufacturer),
-            "acl_mtu": _or_null(opened, a.acl_mtu),
-            "acl_buffers": _or_null(opened, a.acl_buffers),
-            "hci_errors": a.hci_errors,
-        },
+        "adapter": _adapter(mesh.adapter()),
+        "second_adapter": _adapter(second) if second is not None else None,
         "errors_logged": errors_logged(),
     }
 

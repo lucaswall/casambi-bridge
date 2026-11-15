@@ -234,6 +234,7 @@ class Stats:
     standby_failures: int = 0
     standby_drops: int = 0
     standby_last: str = ""  # what last happened to it, in words
+    standby_dev: int = -1  # the adapter it searches, dials or runs on; -1 while waiting or off
     promotions: int = 0  # times it took over from the main link
 
 
@@ -385,6 +386,10 @@ STANDBY_AVOID_MS = 300000
 # drops, and after a moment when a command waits for the main session.
 STANDBY_SETUP_MS = 6000
 STANDBY_SETUP_YIELD_MS = 1500
+SPARE_RETRY_MS = 30000  # a second adapter that failed is opened again after this, as the main one is
+# Packets read from the other adapter per pass of the session loop (every 20 ms or less): a state
+# burst is a few dozen, and a full-duty scan hears a few hundred advertisements a second.
+PUMP_BURST = 64
 # What a session is, for the main engine taking over the standby's (promote).
 SESSION_FIELDS = (
     "link",
@@ -616,8 +621,7 @@ class _Engine:
         self.frames_unlogged = 0
         self.logged_requests = 0
         self.logged_dropped = 0
-        self.hci_errors = 0
-        self.adapter_info = Adapter()
+        self.adapters: dict[int, Adapter] = {}  # by HCI index, as last opened
         lights = UnitSet()
         for u in network.units:
             if is_light(network, u.device_id, -1):
@@ -774,10 +778,29 @@ class _Engine:
             time.sleep(0.1)
 
     def adapter_failed(self, e: Exception, doing: str) -> None:
-        self.hci_errors += 1
-        self.adapter_info.hci_errors = self.hci_errors
+        self.adapter_error(self.hci)
         logerror("mesh", f"the adapter failed {doing}: {e}; reopening it")
         self.hci.close()
+
+    def adapter_opened(self, h: Hci) -> None:
+        with self.stats_lock:
+            errors = self.adapters[h.dev].hci_errors if h.dev in self.adapters else 0
+            self.adapters[h.dev] = Adapter(
+                h.dev, h.address, h.hci_version, h.manufacturer, h.acl_mtu, h.acl_buffers, errors
+            )
+        logline(
+            "mesh",
+            f"adapter hci{h.dev} {h.address}: HCI version {h.hci_version}, manufacturer {h.manufacturer}, "
+            f"ACL {h.acl_mtu} bytes x {h.acl_buffers}",
+        )
+
+    def adapter_error(self, h: Hci) -> None:
+        with self.stats_lock:
+            self.adapters.setdefault(h.dev, Adapter(h.dev)).hci_errors += 1
+
+    def adapter_of(self, dev: int) -> Adapter:
+        with self.stats_lock:
+            return dataclasses.replace(self.adapters.get(dev) or Adapter(dev))
 
     # ------------------------------------------------------------------ advertisements
 
@@ -2104,24 +2127,11 @@ class _Engine:
             self.hci.open()
         except (HciError, OSError) as e:
             self.hci.close()
-            self.hci_errors += 1
+            self.adapter_error(self.hci)
             logerror("mesh", f"the Bluetooth adapter would not open: {e}; trying again in 30 s")
             return False
         self.hci.on_adv = self.on_adv
-        self.adapter_info = Adapter(
-            self.hci.dev,
-            self.hci.address,
-            self.hci.hci_version,
-            self.hci.manufacturer,
-            self.hci.acl_mtu,
-            self.hci.acl_buffers,
-            self.hci_errors,
-        )
-        logline(
-            "mesh",
-            f"adapter hci{self.hci.dev} {self.hci.address}: HCI version {self.hci.hci_version}, manufacturer "
-            f"{self.hci.manufacturer}, ACL {self.hci.acl_mtu} bytes x {self.hci.acl_buffers}",
-        )
+        self.adapter_opened(self.hci)
         return True
 
     # ------------------------------------------------------------------ the probe
@@ -2193,6 +2203,8 @@ class _Engine:
                 if self.pause_flag.is_set():
                     self.hang_up()
                     self.hci.close()
+                    if self.standby is not None and self.standby.spare is not None:
+                        self.standby.spare.close()
                     self.set_phase(Phase.Paused)
                     time.sleep(0.5)
                     continue
@@ -2215,8 +2227,7 @@ class _Engine:
                 self.link = None
                 self.hci.close()
                 if isinstance(e, HciError):
-                    self.hci_errors += 1
-                    self.adapter_info.hci_errors = self.hci_errors
+                    self.adapter_error(self.hci)
                     logerror("mesh", f"the adapter failed: {e}; reopening it")
                 else:
                     logerror("mesh", f"radio fault: {describe(e)}; reopening the adapter")
@@ -2321,15 +2332,30 @@ class _Engine:
         return s
 
 
+def _pump_waiting(h: Hci) -> None:
+    """What the adapter has already sent, handled without waiting for more."""
+    for _ in range(PUMP_BURST):
+        if not h.pump(0):
+            return
+
+
 class _Standby:
     """A second session through another unit, held beside the main one by the radio thread
     (docs/radio.md). The mesh tells every session every unit's state, so when the main link drops
     the main engine carries on through this one's link and nothing is missed. A unit takes one link
     from an adapter, so this is never the unit serving the main session: it goes to another unit's
-    own address, heard advertising beside the session."""
+    own address, heard advertising beside the session. With a second adapter it runs there, and a
+    takeover swaps the two."""
 
     def __init__(self, main: _Engine) -> None:
         self.main = main
+        # The second adapter (HCI_DEV2): whichever the main session is not on. The standby runs on
+        # it while it works, and on the main adapter, as with none, while it does not.
+        self.spare: Hci | None = None
+        self.on_spare = False  # this search, dial or session is on the second adapter
+        self.spare_down = False  # its failure is logged and it has not opened since
+        self.spare_failed_at = 0
+        self.main_error: HciError | None = None  # the main adapter's, met during a setup on the second
         self.e: _Engine | None = None
         self.via = Via()
         self.state = "off"
@@ -2350,8 +2376,31 @@ class _Standby:
         e = self.e
         return self.state == "up" and e is not None and e.link is not None and not e.link.lost
 
+    def radio(self) -> Hci:
+        """The adapter this standby searches, dials and runs on."""
+        return self.spare if self.on_spare and self.spare is not None else self.main.hci
+
     def tick(self) -> None:
-        """Once per pass of the main session's loop, on the radio thread."""
+        """Once per pass of the main session's loop, on the radio thread. A failure of the second
+        adapter ends the standby on it, never the main session; the main adapter's, met during a
+        setup on the second, is raised here for the main session to handle as its own."""
+        try:
+            if self.on_spare:
+                _pump_waiting(self.radio())
+            self.step()
+        except HciError as e:
+            if not self.on_spare:
+                raise
+            c, self.e = self.e, None
+            if c is not None:
+                self.merge(c)
+            self.lose_spare(e, "")
+            self.retry(millis(), f"the second adapter failed: {e}")
+        if self.main_error is not None:
+            err, self.main_error = self.main_error, None
+            raise err
+
+    def step(self) -> None:
         m = self.main
         now = millis()
         if not m.standby_on:
@@ -2383,11 +2432,12 @@ class _Standby:
                 self.retry(now, "no other unit heard advertising beside the session")
             return
         if self.state == "dialling":
-            got = m.hci.connect_poll()
+            r = self.radio()
+            got = r.connect_poll()
             if got is not None:
                 self.linked(*got)
             elif elapsed(now, self.dial_from, STANDBY_CONNECT_WINDOW_MS):
-                m.hci.connect_cancel()
+                r.connect_cancel()
                 self.failed(now, f"no answer in {STANDBY_CONNECT_WINDOW_MS // 1000} s", avoid=True)
 
     def close(self, why: str) -> None:
@@ -2395,18 +2445,67 @@ class _Standby:
         adapter does meanwhile."""
         c, self.e = self.e, None
         state = self.state
+        r = self.radio()
         try:
             if state == "searching":
                 self.stop_search()
-            if state == "dialling" and self.main.hci.sock is not None:
-                self.main.hci.connect_cancel()
+            if state == "dialling" and r.sock is not None:
+                r.connect_cancel()
             if c is not None:
                 self.merge(c)
                 c.hang_up()
                 logline("mesh", f"standby through unit {c.stats_copy().gateway_unit} ended: {why}")
+        except HciError as e:
+            if not self.on_spare:
+                raise
+            self.lose_spare(e, "ending the standby")
         finally:
             self.retries = 0
             self.set("off", why if c is not None else None)
+
+    def open_spare(self, now: int) -> bool:
+        """Whether the second adapter is there for the next standby, opening it if it is not yet."""
+        s, m = self.spare, self.main
+        if s is None:
+            return False
+        if s.sock is not None:
+            return True
+        if self.spare_down and not elapsed(now, self.spare_failed_at, SPARE_RETRY_MS):
+            return False
+        s.on_adv, s.on_wait = m.on_adv, m.beat
+        try:
+            s.open()
+        except (HciError, OSError) as e:
+            self.lose_spare(e, "opening")
+            return False
+        m.adapter_opened(s)
+        if self.spare_down:
+            self.spare_down = False
+            logline("mesh", f"standby: the second adapter hci{s.dev} is back")
+        return True
+
+    def lose_spare(self, e: Exception, doing: str) -> None:
+        """Closes the failed second adapter: standbys use the main adapter until it opens again."""
+        s = self.spare
+        assert s is not None
+        s.close()
+        self.on_spare = False
+        self.main.adapter_error(s)
+        self.spare_failed_at = millis()
+        if not self.spare_down:
+            self.spare_down = True
+            logerror(
+                "mesh",
+                f"standby: the second adapter hci{s.dev} failed{' ' + doing if doing else ''}: {e}; the standby "
+                "uses the main adapter until it opens again",
+            )
+
+    def adapter_failed(self, e: Exception, doing: str) -> None:
+        """The standby engine's: a failure of the second adapter is the standby's alone."""
+        if self.on_spare:
+            self.lose_spare(e, doing)
+        else:
+            self.main.adapter_failed(e, doing)
 
     def yield_scan(self) -> None:
         """A survey takes the scan; the search starts over after it."""
@@ -2435,30 +2534,33 @@ class _Standby:
         with self.main.stats_lock:
             self.main.s.standby_unit = -1
             self.main.s.standby_rssi = 0
+        if self.on_spare:
+            assert self.spare is not None
+            self.spare, self.main.hci = self.main.hci, self.spare
         self.set("waiting", "took over from the main link")
         return c, via
 
     # -- the steps
 
     def search(self, now: int) -> None:
-        m = self.main
+        self.on_spare = self.open_spare(now)
         # Full duty, as the attempt's own scan: beside a session the units advertise seldom, and a
         # survey's 30 % heard none in 15 s where this hears one within 5 s (measured).
         try:
-            m.hci.scan_start(False, SCAN_INTERVAL, SCAN_WINDOW)
-        except HciNoAnswer:
-            raise
+            self.radio().scan_start(False, SCAN_INTERVAL, SCAN_WINDOW)
         except HciError as e:
+            if self.on_spare or isinstance(e, HciNoAnswer):
+                raise
             self.retry(now, f"the scan would not start: {e}")
             return
         self.search_from = now
         self.set("searching")
 
     def stop_search(self) -> None:
-        m = self.main
-        # A survey asked for meanwhile owns the scan now.
-        if m.hci.sock is not None and m.hci.scanning and not m.surveying:
-            m.hci.scan_stop()
+        m, r = self.main, self.radio()
+        # A survey asked for meanwhile owns the main adapter's scan now.
+        if r.sock is not None and r.scanning and not (r is m.hci and m.surveying):
+            r.scan_stop()
 
     def pick(self, now: int) -> AdvSlot | None:
         m = self.main
@@ -2489,7 +2591,7 @@ class _Standby:
             m.s.standby_dials += 1
         self.slot = slot
         self.dial_from = millis()
-        st = m.hci.connect_start(slot.text, slot.addr_type, CONN_PARAMS)
+        st = self.radio().connect_start(slot.text, slot.addr_type, CONN_PARAMS)
         if st:
             self.failed(self.dial_from, f"the adapter refused to dial (0x{st:02x})")
             return
@@ -2517,19 +2619,19 @@ class _Standby:
         with m.stats_lock:
             serving = m.s.gateway_unit
         c = _Engine(m.net, m.address, role="standby ")
-        c.hci = m.hci
+        c.hci = r = self.radio()
         c.policy = m.policy  # the key-exchange form is the network's
         c.copies = m.copies  # a frame both sessions hear is one frame
         c.confirm = m.confirm  # a report it hears confirms the main session's commands
         c.pause_flag, c.reconnect_flag = m.pause_flag, m.reconnect_flag
         c.net_id = m.net_id
         c.beat = self.keep_main  # type: ignore[method-assign]
-        c.adapter_failed = m.adapter_failed  # type: ignore[method-assign]
+        c.adapter_failed = self.adapter_failed  # type: ignore[method-assign]
         via = Via(bytes(slot.addr[:6]), slot.addr_type, slot.unit)
         c.via_unit = slot.unit
         why, unit_fault = "", True
         self.setup_from = millis()
-        m.hci.on_wait = self.keep_main
+        r.on_wait = self.keep_main
         try:
             c.linked(link)
             if c.handshake() == End.Refused:
@@ -2545,7 +2647,7 @@ class _Standby:
             why, unit_fault = str(e), False
         finally:
             self.setup_from = -1
-            m.hci.on_wait = m.beat
+            r.on_wait = m.beat
             self.merge(c)
             if c.refresh:  # its second refusal of the key asks the cloud, as the main's would
                 m.refresh = True
@@ -2564,7 +2666,7 @@ class _Standby:
         self.e, self.via = c, via
         self.retries = 0
         self.rssi_at = now
-        rssi = m.hci.read_rssi(c.link) if c.link is not None else 0
+        rssi = r.read_rssi(c.link) if c.link is not None else 0
         unit = c.stats_copy().gateway_unit
         with m.stats_lock:
             m.s.standby_unit = unit
@@ -2600,7 +2702,7 @@ class _Standby:
             return
         if elapsed(now, self.rssi_at, RSSI_EVERY_MS):
             self.rssi_at = now
-            rssi = m.hci.read_rssi(c.link)
+            rssi = c.hci.read_rssi(c.link)
             with m.stats_lock:
                 m.s.standby_rssi = rssi
 
@@ -2611,6 +2713,13 @@ class _Standby:
         m = self.main
         m.beat()
         m.absorb_commands()
+        if self.setup_from >= 0 and self.on_spare:
+            # The setup waits on the second adapter: the main session's is read here.
+            try:
+                _pump_waiting(m.hci)
+            except HciError as e:
+                self.main_error = e
+                raise _StandbyAbort("the main adapter failed") from e
         if m.link is not None:
             m.drain()
         if self.setup_from < 0:
@@ -2637,9 +2746,14 @@ class _Standby:
 
     def set(self, state: str, last: str | None = None) -> None:
         self.state = state
+        idle = state in ("off", "waiting")
+        if idle:
+            self.on_spare = False
+        dev = -1 if idle else self.radio().dev
         m = self.main
         with m.stats_lock:
             m.s.standby_state = state
+            m.s.standby_dev = dev
             if state != "up":
                 m.s.standby_unit = -1
                 m.s.standby_rssi = 0
@@ -2656,13 +2770,17 @@ def _engine() -> _Engine:
     return _e
 
 
-def begin(network: Network, address: str, hci_dev: int = 0, standby: bool = True) -> None:
+def begin(
+    network: Network, address: str, hci_dev: int = 0, standby: bool = True, hci_dev2: int | None = None
+) -> None:
     global _e
     if _e is not None:
         return
     _e = _Engine(network, address)
     _e.hci.dev = hci_dev
     _e.standby_on = standby
+    if hci_dev2 is not None and _e.standby is not None:
+        _e.standby.spare = Hci(hci_dev2)
     _e.thread.start()
 
 
@@ -2846,8 +2964,18 @@ def failover() -> str | None:
 
 
 def adapter() -> Adapter:
+    """The adapter the main session is on."""
     e = _e
-    return dataclasses.replace(e.adapter_info) if e is not None else Adapter()
+    return e.adapter_of(e.hci.dev) if e is not None else Adapter()
+
+
+def second_adapter() -> Adapter | None:
+    """The other one, when HCI_DEV2 names one."""
+    e = _e
+    sb = e.standby if e is not None else None
+    if e is None or sb is None or sb.spare is None:
+        return None
+    return e.adapter_of(sb.spare.dev)
 
 
 def advert_address(unit: int) -> tuple[str, int] | None:

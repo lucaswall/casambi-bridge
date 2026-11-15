@@ -64,8 +64,10 @@ memory), `python`, `restart_cause` (below), `boot_id`, `p256_self_test`, `addres
 the one full fetch that brings it up to date), `mqtt` (`enabled`, `connected`, `state`,
 `publish_age_s`, `reconnects`, `down_s` (since the broker was last connected, 0 while it is);
 `connected` and `down_s` are `null` and `state` is `off` while MQTT is disabled),
-`adapter` (`dev`, the HCI index; `address`, `hci_version`, `manufacturer`, `acl_mtu`, `acl_buffers`,
-all `null` until the adapter is open; `hci_errors`, failures that reopened it) and `errors_logged`.
+`adapter` (the one the main session is on: `dev`, the HCI index; `address`, `hci_version`,
+`manufacturer`, `acl_mtu`, `acl_buffers`, all `null` until the adapter is open; `hci_errors`,
+failures that reopened it), `second_adapter` (the other one, as `adapter`; `null` without
+`HCI_DEV2`; a takeover swaps the two, [docs/radio.md](radio.md)) and `errors_logged`.
 
 ### Switch events
 
@@ -215,7 +217,8 @@ answers 503 with the reason.
 The service holds a second session through another unit beside the main one
 ([docs/radio.md](radio.md)); when the main link drops, the standby takes over with nothing missed.
 `link.standby` shows it: `state` (`off`, `waiting`, `searching`, `dialling`, `up`), the `unit`
-serving it and its `unit_name`, `rssi`, `session_s`, the `dials`, `failures` and `drops` so far,
+serving it and its `unit_name`, `rssi`, `session_s`, the `adapter` it searches, dials or runs on
+(the HCI index, `null` while it waits or is off), the `dials`, `failures` and `drops` so far,
 and `last`, what last happened to it in words. `link.promotions` counts the takeovers; a drop the
 standby took over still counts in `link.drops`. `POST /api/failover` tests it: 202 when a standby
 is up, and the main link ends as a drop would; then `link.promotions` grows, `link.session_s` and

@@ -16,6 +16,7 @@ class Config:
     casambi_address: str  # lower case, colons
     casambi_password: str = field(repr=False)
     hci_dev: int = 0
+    hci_dev2: int | None = None  # a second adapter, for the standby session (docs/radio.md)
     http_port: int = 8097
     http_bind: str = "0.0.0.0"
     http_extra_hosts: tuple[str, ...] = ()
@@ -53,10 +54,15 @@ def from_env(env: dict[str, str] | None = None) -> Config:
         return int(raw)
 
     extra = tuple(h.strip().lower() for h in e.get("HTTP_EXTRA_HOSTS", "").split(",") if h.strip())
+    hci_dev = number("HCI_DEV", 0, 0, 0xFFFF)
+    hci_dev2 = number("HCI_DEV2", -1, 0, 0xFFFF)
+    if hci_dev2 == hci_dev:
+        raise ValueError("HCI_DEV2 must name another adapter than HCI_DEV")
     return Config(
         casambi_address=address.lower(),
         casambi_password=password,
-        hci_dev=number("HCI_DEV", 0, 0, 0xFFFF),
+        hci_dev=hci_dev,
+        hci_dev2=hci_dev2 if hci_dev2 >= 0 else None,
         # Not below 1024: the container holds no CAP_NET_BIND_SERVICE.
         http_port=number("HTTP_PORT", 8097, 1024, 65535),
         http_bind=e.get("HTTP_BIND", "0.0.0.0").strip() or "0.0.0.0",

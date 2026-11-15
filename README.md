@@ -39,7 +39,8 @@ links, while a standard laptop adapter at the same spot held full sessions every
 Needs Docker and a Bluetooth adapter no other process uses (no bluetoothd holding it).
 
 1. `cp .env.example .env`, `chmod 600 .env`, and fill in the network's Bluetooth address and
-   password (single-quoted), the adapter (`HCI_DEV`), and MQTT when Home Assistant should see the
+   password (single-quoted), the adapter (`HCI_DEV`, and `HCI_DEV2` for a second one), and MQTT
+   when Home Assistant should see the
    lights. Set `STATE_DIR_HOST` to a directory under your home: it will hold the network's keys,
    and `make` creates it mode 700.
 2. `make setup && make verify` to run the tests (`make setup` also installs the commit-msg hook).

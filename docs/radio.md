@@ -73,6 +73,18 @@ the standby held when the main session was hung up, and the main redialled in 1 
 - **What counts.** A drop the standby took over is a drop in `link.drops`, logged as a line, not
   a fault; `link.promotions` counts takeovers. `POST /api/failover` ends the main link on purpose,
   to test it. `STANDBY=0` in `.env`, or `POST /api/radio?standby=0`, holds none.
+- **Two adapters.** With `HCI_DEV2` set, the standby searches, dials and runs on the second
+  adapter, so the two links do not share a radio: its full-duty scan and its setup no longer take
+  the main link's air time, and each link can drop without the other's radio. The radio thread
+  reads the second adapter between passes of the session loop (20 ms at most apart), and the main
+  one while the standby's setup waits on the second. A takeover swaps them: the session goes on on
+  the standby's adapter, and the next standby is dialled on the one the main link left. If the
+  second adapter fails or will not open, only the standby ends: standbys share the main adapter,
+  as with one, until it opens again (tried every 30 s, logged once as an error and once on its
+  return). Probes, surveys and new sessions use the adapter the main session is on.
+  `device.adapter` is that adapter, `device.second_adapter` the other, and `link.standby.adapter`
+  the one the standby is on. The rule above still holds: the standby goes to another unit even
+  though its link would come from another adapter.
 
 ## What was measured
 

@@ -24,3 +24,10 @@ def test_a_privileged_page_port_is_refused() -> None:
     # The container holds no CAP_NET_BIND_SERVICE.
     with pytest.raises(ValueError, match="HTTP_PORT"):
         config.from_env({**BASE, "HTTP_PORT": "80"})
+
+
+def test_a_second_adapter_is_optional_and_another_one() -> None:
+    assert config.from_env(BASE).hci_dev2 is None
+    assert config.from_env({**BASE, "HCI_DEV2": "1"}).hci_dev2 == 1
+    with pytest.raises(ValueError, match="HCI_DEV2"):
+        config.from_env({**BASE, "HCI_DEV": "1", "HCI_DEV2": "1"})

@@ -193,15 +193,16 @@ async function status(){
   const a=d.adapter,q=d.mqtt;
   rows($("device"),[["build",d.build],["uptime",dur(d.uptime_s)+" · since "+d.started],["restart cause",d.restart_cause||"-"],
    ["memory",mb(d.rss_kb)+" · Python "+d.python+" · pid "+d.pid],
-   ["adapter","hci"+a.dev+(a.address===null?" not open":" "+a.address+" · HCI "+a.hci_version+" · "+a.acl_buffers+" ACL buffers of "+a.acl_mtu+" B")+(a.hci_errors?" · reopened "+a.hci_errors+" times":""),a.address===null?"bad":a.hci_errors?"warn":""],
+   adapterRow("adapter",a,"bad"),...(d.second_adapter?[adapterRow("second adapter",d.second_adapter,"warn")]:[]),
    ["mqtt",!q.enabled?"off":q.state+" · last publish "+ago(q.publish_age_s)+" · "+q.reconnects+" reconnects",!q.enabled?"":q.connected?"ok":"warn"],["errors logged",d.errors_logged,d.errors_logged?"warn":""]]);
   $("stale").textContent="updated "+new Date().toLocaleTimeString();$("stale").className="";
   return d;
  }catch(e){$("stale").textContent=why;$("stale").className="warn"}
 }
 const hx=v=>v===null?"-":hex(v);
-const standby=k=>{const b=k.standby;return b.state==="up"?"up through "+(b.unit_name||"unit")+" (unit "+b.unit+") · "+dbm(b.rssi)+" · "+dur(b.session_s):
- b.state+(b.last?": "+b.last:"")+(b.failures||b.drops?" · "+b.failures+" failed dials, "+b.drops+" drops":"")};
+const adapterRow=(name,a,closed)=>[name,"hci"+a.dev+(a.address===null?" not open":" "+a.address+" · HCI "+a.hci_version+" · "+a.acl_buffers+" ACL buffers of "+a.acl_mtu+" B")+(a.hci_errors?" · reopened "+a.hci_errors+" times":""),a.address===null?closed:a.hci_errors?"warn":""];
+const standby=k=>{const b=k.standby,on=b.adapter===null?"":" · hci"+b.adapter;return b.state==="up"?"up through "+(b.unit_name||"unit")+" (unit "+b.unit+") · "+dbm(b.rssi)+" · "+dur(b.session_s)+on:
+ b.state+on+(b.last?": "+b.last:"")+(b.failures||b.drops?" · "+b.failures+" failed dials, "+b.drops+" drops":"")};
 function unitLine(u){
  const parts=[u.id+" "+u.name,u.model||"no fixture",u.controls||"-"];
  if(!u.reported)parts.push("no report");

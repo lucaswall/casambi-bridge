@@ -286,7 +286,7 @@ class Service:
             lambda b: self.store.save_json(store.HA_BUTTONS, b),
         )
         if self.network_loaded:
-            mesh.begin(self.network, cfg.casambi_address, cfg.hci_dev, cfg.standby)
+            mesh.begin(self.network, cfg.casambi_address, cfg.hci_dev, cfg.standby, cfg.hci_dev2)
         threading.Thread(target=self.cloud_loop, name="cloud", daemon=True).start()
 
         def on_signal(signum: int, _frame: Any) -> None:
