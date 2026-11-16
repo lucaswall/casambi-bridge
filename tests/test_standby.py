@@ -438,6 +438,33 @@ def test_a_takeover_from_the_second_adapter_swaps_the_adapters() -> None:
     assert e.stats_copy().standby_dev == 0
 
 
+def test_a_main_adapter_that_will_not_open_hands_the_session_the_second_one() -> None:
+    e, second = with_second_adapter()
+    sb = e.standby
+    assert sb is not None
+    first = e.hci
+    first.close()
+    first.fail_open = True  # type: ignore[attr-defined]
+    assert not e.open_adapter() and e.take_spare()
+    assert e.hci is second and second.sock is not None and sb.spare is first
+    assert e.adapter_of(0).hci_errors == 1
+    sb.tick()  # too soon to try the failed one again: the next standby shares the session's adapter
+    assert sb.state == "searching" and second.scanning and first.opens == 1  # type: ignore[attr-defined]
+
+
+def test_with_both_adapters_gone_the_main_session_backs_off() -> None:
+    e, second = with_second_adapter()
+    e.hci.close()
+    e.hci.fail_open = True  # type: ignore[attr-defined]
+    second.fail_open = True
+    assert not e.open_adapter() and not e.take_spare()
+    assert second.opens == 1
+
+
+def test_with_one_adapter_there_is_none_to_take() -> None:
+    assert not engine().take_spare()
+
+
 def test_a_setup_on_the_second_adapter_keeps_reading_the_main_one(monkeypatch: pytest.MonkeyPatch) -> None:
     e = standby_setup(monkeypatch, 20)
     sb = e.standby

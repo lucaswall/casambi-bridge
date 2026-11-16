@@ -785,6 +785,9 @@ class _Engine:
     def adapter_opened(self, h: Hci) -> None:
         with self.stats_lock:
             errors = self.adapters[h.dev].hci_errors if h.dev in self.adapters else 0
+            # A replugged adapter's count goes with it to the index it came back under.
+            for dev in [d for d, a in self.adapters.items() if d != h.dev and a.address == h.address]:
+                errors += self.adapters.pop(dev).hci_errors
             self.adapters[h.dev] = Adapter(
                 h.dev, h.address, h.hci_version, h.manufacturer, h.acl_mtu, h.acl_buffers, errors
             )
@@ -2128,10 +2131,24 @@ class _Engine:
         except (HciError, OSError) as e:
             self.hci.close()
             self.adapter_error(self.hci)
-            logerror("mesh", f"the Bluetooth adapter would not open: {e}; trying again in 30 s")
+            logerror("mesh", f"the Bluetooth adapter hci{self.hci.dev} would not open: {e}")
             return False
-        self.hci.on_adv = self.on_adv
+        self.hci.on_adv, self.hci.on_wait = self.on_adv, self.beat
         self.adapter_opened(self.hci)
+        return True
+
+    def take_spare(self) -> bool:
+        """The main session's adapter would not open: the session goes on the second one, and the
+        failed one becomes the second, tried again as a failed second adapter is."""
+        sb = self.standby
+        if sb is None or sb.spare is None:
+            return False
+        sb.spare.close()
+        sb.spare, self.hci = self.hci, sb.spare
+        if not self.open_adapter():
+            return False
+        sb.spare_down, sb.spare_failed_at = True, millis()
+        logline("mesh", f"the session goes on on hci{self.hci.dev}, the second adapter")
         return True
 
     # ------------------------------------------------------------------ the probe
@@ -2208,7 +2225,7 @@ class _Engine:
                     self.set_phase(Phase.Paused)
                     time.sleep(0.5)
                     continue
-                if self.hci.sock is None and not self.open_adapter():
+                if self.hci.sock is None and not self.open_adapter() and not self.take_spare():
                     self.set_phase(Phase.Backoff)
                     self.rest(30000)
                     continue
@@ -2771,13 +2788,17 @@ def _engine() -> _Engine:
 
 
 def begin(
-    network: Network, address: str, hci_dev: int = 0, standby: bool = True, hci_dev2: int | None = None
+    network: Network,
+    address: str,
+    hci_dev: int | str = 0,
+    standby: bool = True,
+    hci_dev2: int | str | None = None,
 ) -> None:
     global _e
     if _e is not None:
         return
     _e = _Engine(network, address)
-    _e.hci.dev = hci_dev
+    _e.hci = Hci(hci_dev)
     _e.standby_on = standby
     if hci_dev2 is not None and _e.standby is not None:
         _e.standby.spare = Hci(hci_dev2)

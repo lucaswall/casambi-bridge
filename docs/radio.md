@@ -15,6 +15,11 @@ HCI user channel (`HCI_CHANNEL_USER`), which gives one process the whole control
   network namespace, where the Bluetooth sockets live; the host user needs only Docker.
 - **One process at a time.** Raw-HCI tools, `btmgmt` and the service exclude each other: stop the
   service (`make stop`) before using the adapter for anything else.
+- **Name it by address where it can move.** The kernel numbers adapters in the order they appear,
+  and an adapter unplugged while the service holds it comes back under a new index (the old one
+  stays taken until the service lets it go). `HCI_DEV` and `HCI_DEV2` take an index (`0` for
+  `hci0`) or the adapter's address; an adapter opened once is found again by its address either
+  way, so a replug is picked up at the next reopen with no restart.
 
 The adapter is reset when the service starts, and reopened when it errors, disappears or leaves
 a command unanswered (`device.adapter.hci_errors` counts those): under the user channel the kernel
@@ -81,7 +86,9 @@ the standby held when the main session was hung up, and the main redialled in 1 
   the standby's adapter, and the next standby is dialled on the one the main link left. If the
   second adapter fails or will not open, only the standby ends: standbys share the main adapter,
   as with one, until it opens again (tried every 30 s, logged once as an error and once on its
-  return). Probes, surveys and new sessions use the adapter the main session is on.
+  return). If the main session's adapter will not open, the session goes on the second one, and
+  the failed one is tried again as a failed second adapter is. Probes, surveys and new sessions
+  use the adapter the main session is on.
   `device.adapter` is that adapter, `device.second_adapter` the other, and `link.standby.adapter`
   the one the standby is on. The rule above still holds: the standby goes to another unit even
   though its link would come from another adapter.

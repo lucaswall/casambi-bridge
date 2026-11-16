@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import fcntl
 import os
 import select
 import socket
@@ -25,6 +26,9 @@ from .log import uptime_ms
 AF_BLUETOOTH = 31
 BTPROTO_HCI = 1
 HCI_CHANNEL_USER = 1
+HCIGETDEVLIST = 0x800448D2  # _IOR('H', 210, int), include/net/bluetooth/hci_sock.h
+HCIGETDEVINFO = 0x800448D3  # _IOR('H', 211, int)
+HCI_MAX_DEV = 16
 
 PKT_CMD, PKT_ACL, PKT_EVENT = 1, 2, 4
 
@@ -164,11 +168,31 @@ class ConnParams:
     scan_window: int = 96
 
 
+def adapters() -> dict[int, str]:
+    """The host's adapters, index: address. Listing them needs neither a bind nor a privilege."""
+    with socket.socket(AF_BLUETOOTH, socket.SOCK_RAW | socket.SOCK_CLOEXEC, BTPROTO_HCI) as s:
+        # struct hci_dev_list_req: a u16 count, then {u16 dev_id; u32 dev_opt} from byte 4.
+        req = bytearray(struct.pack("<H", HCI_MAX_DEV) + bytes(2 + 8 * HCI_MAX_DEV))
+        fcntl.ioctl(s, HCIGETDEVLIST, req)
+        found = {}
+        for i in range(struct.unpack_from("<H", req)[0]):
+            dev = struct.unpack_from("<H", req, 4 + 8 * i)[0]
+            # struct hci_dev_info, 92 bytes: dev_id, name[8], then the address at byte 10.
+            info = bytearray(struct.pack("<H", dev) + bytes(90))
+            try:
+                fcntl.ioctl(s, HCIGETDEVINFO, info)
+            except OSError:
+                continue  # gone between the two calls
+            found[dev] = format_address(bytes(info[10:16]))
+        return found
+
+
 class Hci:
-    def __init__(self, dev: int) -> None:
-        self.dev = dev
+    def __init__(self, dev: int | str) -> None:
+        """dev: an index, or an address to find the adapter by (docs/radio.md)."""
+        self.dev = dev if isinstance(dev, int) else -1
         self.sock: socket.socket | None = None
-        self.address = ""
+        self.address = dev if isinstance(dev, str) else ""
         self.hci_version = 0
         self.manufacturer = 0
         self.acl_mtu = 27
@@ -193,7 +217,24 @@ class Hci:
 
     # ---------------------------------------------------------------- the socket
 
+    def locate(self) -> int:
+        """The adapter's index now. Once its address is known it is followed by that: an adapter
+        replugged while a socket still holds its index comes back under a new one."""
+        if not self.address:
+            return self.dev
+        try:
+            found = adapters()
+        except OSError as e:
+            if self.dev < 0:
+                raise HciError(f"{self.address}: the host's adapters could not be listed: {e}") from e
+            return self.dev
+        for dev, address in found.items():
+            if address == self.address:
+                return dev
+        raise HciError(f"adapter {self.address} is not on the host")
+
     def open(self) -> None:
+        self.dev = self.locate()
         s = socket.socket(AF_BLUETOOTH, socket.SOCK_RAW | socket.SOCK_CLOEXEC, BTPROTO_HCI)
         # Python's socket.bind cannot express sockaddr_hci's channel field.
         libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)

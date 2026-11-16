@@ -8,12 +8,14 @@ from collections.abc import Iterator
 
 import pytest
 
+import casambi_bridge.hci as hcimod
 from casambi_bridge.hci import (
     PKT_ACL,
     PKT_CMD,
     PKT_EVENT,
     ConnParams,
     Hci,
+    HciError,
     HciNoAnswer,
     Link,
 )
@@ -135,3 +137,40 @@ def test_a_link_that_drops_before_it_is_polled_is_handed_back_lost(pair: tuple[H
     link, status = got
     assert status == 0 and link is not None and link.lost and link.reason == 0x3E
     assert 0x40 not in hci.links
+
+
+ADAPTERS = {0: "00:00:5e:00:53:a0", 2: "00:00:5e:00:53:a1"}
+
+
+def test_an_adapter_named_by_its_address_is_found_under_its_index_now(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(hcimod, "adapters", lambda: ADAPTERS)
+    assert Hci("00:00:5e:00:53:a1").locate() == 2
+
+
+def test_an_adapter_once_opened_is_followed_by_its_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Replugged while this process held hci1, it came back as hci2.
+    monkeypatch.setattr(hcimod, "adapters", lambda: ADAPTERS)
+    h = Hci(1)
+    assert h.locate() == 1  # its address is not known before its first open
+    h.address = "00:00:5e:00:53:a1"
+    assert h.locate() == 2
+
+
+def test_an_adapter_not_on_the_host_is_an_adapter_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hcimod, "adapters", lambda: {0: "00:00:5e:00:53:a0"})
+    with pytest.raises(HciError, match="00:00:5e:00:53:a1"):
+        Hci("00:00:5e:00:53:a1").locate()
+
+
+def test_an_index_is_kept_when_the_adapters_cannot_be_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refused() -> dict[int, str]:
+        raise OSError(97, "Address family not supported by protocol")
+
+    monkeypatch.setattr(hcimod, "adapters", refused)
+    h = Hci(1)
+    h.address = "00:00:5e:00:53:a1"
+    assert h.locate() == 1
+    with pytest.raises(HciError, match="listed"):
+        Hci("00:00:5e:00:53:a1").locate()

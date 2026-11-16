@@ -31,3 +31,12 @@ def test_a_second_adapter_is_optional_and_another_one() -> None:
     assert config.from_env({**BASE, "HCI_DEV2": "1"}).hci_dev2 == 1
     with pytest.raises(ValueError, match="HCI_DEV2"):
         config.from_env({**BASE, "HCI_DEV": "1", "HCI_DEV2": "1"})
+
+
+def test_an_adapter_may_be_named_by_its_address() -> None:
+    cfg = config.from_env({**BASE, "HCI_DEV": "00:00:5E:00:53:A0", "HCI_DEV2": "00:00:5e:00:53:a1"})
+    assert (cfg.hci_dev, cfg.hci_dev2) == ("00:00:5e:00:53:a0", "00:00:5e:00:53:a1")
+    with pytest.raises(ValueError, match="HCI_DEV2"):
+        config.from_env({**BASE, "HCI_DEV": "00:00:5e:00:53:a0", "HCI_DEV2": "00:00:5E:00:53:A0"})
+    with pytest.raises(ValueError, match="HCI_DEV"):
+        config.from_env({**BASE, "HCI_DEV": "hci0"})

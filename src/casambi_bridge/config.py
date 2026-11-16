@@ -15,8 +15,8 @@ _ADDRESS = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
 class Config:
     casambi_address: str  # lower case, colons
     casambi_password: str = field(repr=False)
-    hci_dev: int = 0
-    hci_dev2: int | None = None  # a second adapter, for the standby session (docs/radio.md)
+    hci_dev: int | str = 0  # an index (the N of hciN) or the adapter's address
+    hci_dev2: int | str | None = None  # a second adapter, for the standby session (docs/radio.md)
     http_port: int = 8097
     http_bind: str = "0.0.0.0"
     http_extra_hosts: tuple[str, ...] = ()
@@ -53,16 +53,25 @@ def from_env(env: dict[str, str] | None = None) -> Config:
             raise ValueError(f"{name} must be a number from {lo} to {hi}")
         return int(raw)
 
+    def adapter(name: str, default: int) -> int | str:
+        # The kernel numbers adapters in the order they appear: an address survives a replug.
+        raw = e.get(name, "").strip()
+        if _ADDRESS.match(raw):
+            return raw.lower()
+        if raw and not (raw.isascii() and raw.isdigit() and int(raw) <= 0xFFFF):
+            raise ValueError(f"{name} must be an adapter's index (the N of hciN) or its address")
+        return int(raw) if raw else default
+
     extra = tuple(h.strip().lower() for h in e.get("HTTP_EXTRA_HOSTS", "").split(",") if h.strip())
-    hci_dev = number("HCI_DEV", 0, 0, 0xFFFF)
-    hci_dev2 = number("HCI_DEV2", -1, 0, 0xFFFF)
+    hci_dev = adapter("HCI_DEV", 0)
+    hci_dev2 = adapter("HCI_DEV2", -1)
     if hci_dev2 == hci_dev:
         raise ValueError("HCI_DEV2 must name another adapter than HCI_DEV")
     return Config(
         casambi_address=address.lower(),
         casambi_password=password,
         hci_dev=hci_dev,
-        hci_dev2=hci_dev2 if hci_dev2 >= 0 else None,
+        hci_dev2=None if hci_dev2 == -1 else hci_dev2,
         # Not below 1024: the container holds no CAP_NET_BIND_SERVICE.
         http_port=number("HTTP_PORT", 8097, 1024, 65535),
         http_bind=e.get("HTTP_BIND", "0.0.0.0").strip() or "0.0.0.0",

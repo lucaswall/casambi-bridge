@@ -64,7 +64,8 @@ memory), `python`, `restart_cause` (below), `boot_id`, `p256_self_test`, `addres
 the one full fetch that brings it up to date), `mqtt` (`enabled`, `connected`, `state`,
 `publish_age_s`, `reconnects`, `down_s` (since the broker was last connected, 0 while it is);
 `connected` and `down_s` are `null` and `state` is `off` while MQTT is disabled),
-`adapter` (the one the main session is on: `dev`, the HCI index; `address`, `hci_version`,
+`adapter` (the one the main session is on: `dev`, the HCI index, -1 for one named by an address
+not yet found; `address`, `hci_version`,
 `manufacturer`, `acl_mtu`, `acl_buffers`, all `null` until the adapter is open; `hci_errors`,
 failures that reopened it), `second_adapter` (the other one, as `adapter`; `null` without
 `HCI_DEV2`; a takeover swaps the two, [docs/radio.md](radio.md)) and `errors_logged`.
