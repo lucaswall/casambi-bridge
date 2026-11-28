@@ -12,10 +12,10 @@ implemented, `docs/api.md` for the HTTP API, `docs/home-assistant.md` for the MQ
 
 ---
 
-## RULE 0 — WRITE EVERYTHING AS IF THE REPOSITORY WERE PUBLIC
+## RULE 0 — THIS REPOSITORY IS PUBLIC
 
-It is private and may be made public. Write every file and commit message as if it already were —
-a value pushed once cannot be recalled. This rule outranks convenience.
+Everything here is world-readable, including the full commit history, and a value pushed once
+cannot be recalled. This rule outranks convenience.
 
 **Never commit, in any file or commit message:**
 
@@ -39,10 +39,6 @@ extended regex in the gitignored `local/secret_patterns`, and refuses any binary
 a screenshot hides what no pattern sees); the commit-msg hook `make setup` installs, and CI, run the
 same patterns over commit messages. None of it can tell a real key from a fixture, so read your own
 diff.
-
-**Before the repository goes public:** every commit's author and committer carry the owner's own
-email address. Rewrite them to the GitHub noreply address while the history is small (a history
-rewrite and a force push: the owner's call), and set that address in this clone's git config.
 
 ---
 
